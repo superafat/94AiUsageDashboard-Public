@@ -104,6 +104,14 @@ button:disabled { cursor: wait; opacity: .65; }
 .period-selector button { flex: 1 1 calc(20% - 5px); min-width: 58px; min-height: 44px; padding: 8px 4px; border: 0; border-radius: 12px; background: transparent; color: var(--muted); font-weight: 800; font-size: 13px; cursor: pointer; white-space: nowrap; text-align: center; }
 .period-selector button[data-active="true"] { background: var(--text); color: #fffaf3; box-shadow: var(--shadow-sm); }
 .history-coverage-notice { margin-top: 10px; padding: 10px 14px; border: 1px solid #eadbc8; border-radius: 12px; background: #fffdf9; color: #7d6b5c; font-size: 12px; line-height: 1.5; }
+.history-conflict-notice { margin-top: 10px; padding: 12px 14px; border: 1px solid #f0c9c9; border-radius: 12px; background: #fff8f8; color: #a43434; font-size: 12px; line-height: 1.5; }
+.history-conflict-notice strong { display: block; margin-bottom: 4px; font-weight: 800; color: #881b1b; }
+.history-conflict-notice p { margin: 0; color: #a43434; }
+.history-provider-card--conflict { border-color: #f2d2d2; background: #fffcfc; }
+.conflict-badge { color: #a43434 !important; font-size: 13px !important; font-weight: 700 !important; text-align: right; }
+.conflict-status { color: var(--muted); font-size: 11px; text-align: right; }
+.usage-summary-card__warning { margin-top: 4px; color: #a43434; font-size: 10px; font-weight: 600; line-height: 1.3; }
+.usage-summary-card--conflict { border-color: #eed7d7; }
 .stats-summary-grid { display: grid; gap: 10px; margin-top: 14px; }
 .metric-summary { min-width: 0; padding: 17px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-sm); }
 .metric-summary > span, .metric-summary > small { display: block; color: var(--muted); font-size: 11px; }

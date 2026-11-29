@@ -15,7 +15,7 @@ import {
   type UsageSnapshot,
 } from '@94ai/core';
 import { historyDocPath, historyChunkPath, resetInventoryDocPath, resetRequestDocPath, resetResultDocPath, usageDocPath } from './paths';
-import { assembleUsageHistory, parseHistorySummary, splitHistoryForStorage, HISTORY_MAX_CHUNKS } from './history-storage';
+import { assembleUsageHistory, parseHistoryChunk, parseHistorySummary, splitHistoryForStorage, HISTORY_MAX_CHUNKS } from './history-storage';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -188,7 +188,9 @@ export async function readUsageHistoryRest(
   fetchImpl: FetchLike = fetch,
   signal?: AbortSignal,
 ): Promise<UsageHistorySnapshot | undefined> {
-  const url = restDocumentUrl(projectId, historyDocPath(uid, deviceId, providerId));
+  const relativePath = historyDocPath(uid, deviceId, providerId);
+  const expectedName = `projects/${projectId}/databases/(default)/documents/${relativePath}`;
+  const url = restDocumentUrl(projectId, relativePath);
   const { signal: effectiveSignal, cleanup } = composeSignal(signal, 15_000);
   try {
     const response = await fetchImpl(url, {
@@ -198,8 +200,11 @@ export async function readUsageHistoryRest(
     });
     if (response.status === 404) return undefined;
     if (!response.ok) throw new Error(`Firestore history read failed (${response.status})`);
-    const payload = await response.json() as { fields?: Record<string, FirestoreValue> };
-    if (!payload.fields) throw new Error('Firestore history document is missing fields');
+    const payload = await response.json() as { name?: string; fields?: Record<string, FirestoreValue> };
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !payload.fields
+      || typeof payload.fields !== 'object' || Array.isArray(payload.fields)) throw new Error('Firestore history document is missing fields');
+    // Claimed payload identity cannot substitute for the returned Firestore resource identity.
+    if (payload.name !== expectedName) throw new Error('history document path mismatch');
     const summary = parseHistorySummary(decodeMap(payload.fields));
     if (summary.userId !== uid || summary.deviceId !== deviceId || summary.providerId !== providerId) throw new Error('history identity mismatch');
     if (!('storageVersion' in summary)) return summary;
@@ -210,9 +215,34 @@ export async function readUsageHistoryRest(
       headers: { authorization: `Bearer ${idToken}`, accept: 'application/json' },
     });
     if (!chunksResponse.ok) throw new Error(`Firestore history chunks read failed (${chunksResponse.status})`);
-    const page = await chunksResponse.json() as { documents?: Array<{ fields?: Record<string, FirestoreValue> }>; nextPageToken?: string };
-    if (page.nextPageToken) throw new Error('history chunks exceed bounds');
-    return assembleUsageHistory(summary, (page.documents ?? []).map(d => decodeMap(d.fields ?? {})));
+    const page = await chunksResponse.json() as {
+      documents?: Array<{ name?: string; fields?: Record<string, FirestoreValue> }>;
+      nextPageToken?: string;
+    };
+    if (!page || typeof page !== 'object' || Array.isArray(page)
+      || Object.keys(page).some(key => !['documents', 'nextPageToken'].includes(key))) {
+      throw new Error('invalid Firestore history chunks payload');
+    }
+    if (page.nextPageToken !== undefined && (typeof page.nextPageToken !== 'string' || page.nextPageToken.length > 0)) {
+      throw new Error('history chunks response incomplete or exceeds bounds');
+    }
+    const documents = Object.hasOwn(page, 'documents') ? page.documents : [];
+    if (!Array.isArray(documents)) throw new Error('invalid Firestore history chunks documents');
+    if (documents.length > HISTORY_MAX_CHUNKS) throw new Error('history chunks exceed bounds');
+    const chunks = documents.map(document => {
+      if (!document || typeof document !== 'object' || Array.isArray(document) || !document.fields
+        || typeof document.fields !== 'object' || Array.isArray(document.fields)) {
+        throw new Error('invalid Firestore history chunks document structure');
+      }
+      const chunk = parseHistoryChunk(decodeMap(document.fields));
+      if (chunk.userId !== uid || chunk.deviceId !== deviceId || chunk.providerId !== providerId) {
+        throw new Error('history chunk identity mismatch');
+      }
+      const expectedChunkName = `${expectedName}/historyChunks/${chunk.chunkId}`;
+      if (document.name !== expectedChunkName) throw new Error('history chunk document path mismatch');
+      return chunk;
+    });
+    return assembleUsageHistory(summary, chunks);
   } finally {
     cleanup();
   }

@@ -77,7 +77,7 @@ function AuthenticatedRoutes({ user, usage, history, preferences, location, serv
     hasStale={items.some((item) => isSnapshotStale(item, now))} onNavigate={navigate}
     isFamilyEnabled={preferences.isFamilyEnabled}
   />, true);
-  if (location.route === 'usage') return shell(<UsageStatsScreen items={historyItems} now={new Date(now)} />);
+  if (location.route === 'usage') return shell(<UsageStatsScreen items={historyItems} usageItems={items} now={new Date(now)} />);
   if (location.route === 'resets') return shell(<ResetCreditsScreen items={items} now={new Date(now)} userId={user.uid} resetCommands={services.resetCommands} />);
   if (location.route === 'provider') {
     const snapshot = items.find((item) =>

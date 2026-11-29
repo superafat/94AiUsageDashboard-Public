@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeLegacyUsageHistory, readLegacyUsageHistory } from './history';
+import { classifyOpenUsageHistoryScope, normalizeLegacyUsageHistory, readLegacyUsageHistory } from './history';
 
 const fixture = [{
   providerId: 'codex', plan: 'Pro 20x', fetchedAt: '2026-09-06T01:00:00.000Z', lines: [
@@ -313,5 +313,99 @@ describe('OpenUsage legacy history adapter', () => {
     expect(history.periods.last30Days?.tokens).toBe(30000);
     // last30Days cost must NOT be reused because source local date (2026-08-20) !== collector local date (2026-09-06)
     expect(history.periods.last30Days?.estimatedCostUsd).toBeUndefined();
+  });
+
+  it('detects Across your Macs note and assigns combined sourceScope', () => {
+    const combinedSource = [{
+      providerId: 'codex',
+      fetchedAt: '2026-09-06T12:00:00.000Z',
+      lines: [
+        {
+          type: 'barChart',
+          label: 'Usage Trend',
+          note: 'Across your Macs · iCloud Sync active',
+          points: [
+            { date: '2026-09-06', value: 50000 },
+          ],
+        },
+      ],
+    }];
+    const history = normalizeLegacyUsageHistory(combinedSource, new Date('2026-09-06T12:00:00.000Z'))[0]!;
+    expect(history.sourceScope).toBe('combined');
+    expect(history.sourceId).toBe('codex:combined');
+    expect(history.sourceRevision).toBe('2026-09-06T12:00:00.000Z');
+  });
+
+  it('assigns device-local sourceScope when provider is known machine-local and note is absent', () => {
+    const localSource = [{
+      providerId: 'codex',
+      fetchedAt: '2026-09-06T12:00:00.000Z',
+      lines: [
+        {
+          type: 'barChart',
+          label: 'Usage Trend',
+          points: [
+            { date: '2026-09-06', value: 50000 },
+          ],
+        },
+      ],
+    }];
+    const history = normalizeLegacyUsageHistory(localSource, new Date('2026-09-06T12:00:00.000Z'), 'mac-test')[0]!;
+    expect(history.sourceScope).toBe('device-local');
+    expect(history.sourceId).toBe('codex:device-local:mac-test');
+  });
+
+  it('assigns account-wide sourceScope for Cursor', () => {
+    const cursorSource = [{
+      providerId: 'cursor',
+      fetchedAt: '2026-09-06T12:00:00.000Z',
+      lines: [
+        {
+          type: 'barChart',
+          label: 'Usage Trend',
+          points: [
+            { date: '2026-09-06', value: 30000 },
+          ],
+        },
+      ],
+    }];
+    const history = normalizeLegacyUsageHistory(cursorSource, new Date('2026-09-06T12:00:00.000Z'), 'mac-1')[0]!;
+    expect(history.sourceScope).toBe('account-wide');
+    expect(history.sourceId).toBe('cursor:account-wide');
+  });
+
+  it('assigns unknown sourceScope for unproven providers', () => {
+    const unprovenSource = [{
+      providerId: 'copilot',
+      fetchedAt: '2026-09-06T12:00:00.000Z',
+      lines: [
+        {
+          type: 'barChart',
+          label: 'Usage Trend',
+          points: [
+            { date: '2026-09-06', value: 10000 },
+          ],
+        },
+      ],
+    }];
+    const history = normalizeLegacyUsageHistory(unprovenSource, new Date('2026-09-06T12:00:00.000Z'), 'mac-2')[0]!;
+    expect(history.sourceScope).toBe('unknown');
+    expect(history.sourceId).toBe('copilot:unknown:mac-2');
+  });
+
+  it('explicitly classifies scope with classifyOpenUsageHistoryScope', () => {
+    expect(classifyOpenUsageHistoryScope('codex')).toBe('device-local');
+    expect(classifyOpenUsageHistoryScope('claude@work')).toBe('device-local');
+    expect(classifyOpenUsageHistoryScope('antigravity')).toBe('device-local');
+    expect(classifyOpenUsageHistoryScope('opencode')).toBe('device-local');
+
+    expect(classifyOpenUsageHistoryScope('cursor')).toBe('account-wide');
+    expect(classifyOpenUsageHistoryScope('cursor@enterprise')).toBe('account-wide');
+
+    expect(classifyOpenUsageHistoryScope('codex', 'Across your Macs · iCloud')).toBe('combined');
+    expect(classifyOpenUsageHistoryScope('cursor', 'Across your Macs · iCloud')).toBe('combined');
+
+    expect(classifyOpenUsageHistoryScope('copilot')).toBe('unknown');
+    expect(classifyOpenUsageHistoryScope('unproven_provider')).toBe('unknown');
   });
 });

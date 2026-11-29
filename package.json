@@ -15,6 +15,9 @@
     "packages/client",
     "packages/ui"
   ],
+  "overrides": {
+    "@grpc/grpc-js": "^1.14.7"
+  },
   "scripts": {
     "lint": "eslint . --ext .js,.mjs,.cjs,.ts,.tsx",
     "typecheck": "npm run typecheck --workspaces --if-present",

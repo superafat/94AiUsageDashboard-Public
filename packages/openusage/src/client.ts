@@ -20,6 +20,8 @@ export async function fetchOpenUsageLimits(options: OpenUsageClientOptions = {})
   try {
     const response = await fetch(new URL('/v1/limits', baseUrl), {
       method: 'GET',
+      // Only the admitted limits endpoint may supply quota; never follow Location.
+      redirect: 'manual',
       headers: { accept: 'application/json' },
       signal: controller.signal,
     });

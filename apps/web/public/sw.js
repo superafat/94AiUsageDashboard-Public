@@ -1,52 +1,99 @@
 /* global self, caches, indexedDB */
-const CACHE = '94ai-usage-dashboard-v2';
+// Replaced with a digest of generated build bytes by stamp-pwa-build.mjs.
+const BUILD_REVISION = 'development';
+const CACHE = `94ai-usage-dashboard-${BUILD_REVISION}`;
 function isStaticShell(url) {
-  return url.origin === self.location.origin && !url.search && (
+  return url.origin === self.location.origin && !url.search && !url.username && !url.password && (
     ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'].includes(url.pathname)
     || /^\/assets\/[^/]+\.(?:js|css|png|svg|woff2?)$/.test(url.pathname)
   );
 }
-
+const JAVASCRIPT_MIMES = new Set([
+  'text/javascript', 'application/javascript', 'application/ecmascript', 'text/ecmascript',
+  'application/x-javascript', 'application/x-ecmascript', 'text/jscript', 'text/livescript',
+  'text/x-javascript', 'text/x-ecmascript', 'text/javascript1.0', 'text/javascript1.1',
+  'text/javascript1.2', 'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5',
+]);
+function expectedMimeMatches(path, response) {
+  if (!response.ok || response.redirected) return false;
+  const mime = (response.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+  if (path.endsWith('.js')) return JAVASCRIPT_MIMES.has(mime);
+  if (path.endsWith('.css')) return mime === 'text/css';
+  if (path.endsWith('.woff2')) return mime === 'font/woff2';
+  if (path.endsWith('.woff')) return mime === 'font/woff' || mime === 'application/font-woff';
+  if (path.endsWith('.png')) return mime === 'image/png';
+  if (path.endsWith('.svg')) return mime === 'image/svg+xml';
+  if (path === '/manifest.webmanifest') return mime === 'application/manifest+json' || mime === 'application/json';
+  return (path === '/' || path === '/index.html') && mime === 'text/html';
+}
+function unavailableAsset() {
+  return new Response('Static asset unavailable. Reconnect and refresh the application.', {
+    status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+  });
+}
+async function evictAsset(path) {
+  await caches.open(CACHE).then(cache => cache.delete(path, { ignoreVary: true })).catch(() => undefined);
+}
 async function precacheShell() {
-  const cache = await caches.open(CACHE);
-  const response = await fetch('/');
-  if (!response.ok) throw new Error('App shell unavailable');
-  await cache.put('/', response.clone());
-  const html = await response.text();
+  const response = await fetch('/', { cache: 'reload' });
+  if (!expectedMimeMatches('/', response)) throw new Error('App shell MIME unavailable');
+  const html = await response.clone().text();
+  const entries = [['/', response]];
   const paths = new Set(['/manifest.webmanifest']);
   for (const match of html.matchAll(/(?:src|href)="([^"#]+)"/g)) {
     const url = new URL(match[1], self.location.origin);
     if (isStaticShell(url)) paths.add(url.pathname);
   }
-  await cache.addAll([...paths]);
+  for (const path of paths) {
+    const asset = await fetch(path, { cache: 'reload' });
+    if (!expectedMimeMatches(path, asset)) {
+      await evictAsset(path);
+      throw new Error('Static asset MIME unavailable');
+    }
+    entries.push([path, asset]);
+  }
+  const cache = await caches.open(CACHE);
+  for (const [path, asset] of entries) await cache.put(path, asset);
 }
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(precacheShell());
-  self.skipWaiting();
-});
-self.addEventListener('activate', (event) => event.waitUntil((async () => {
+self.addEventListener('install', event => event.waitUntil((async () => {
+  await precacheShell();
+  await self.skipWaiting();
+})()));
+self.addEventListener('activate', event => event.waitUntil((async () => {
   for (const key of await caches.keys()) {
     if (key.startsWith('94ai-usage-dashboard-') && key !== CACHE) await caches.delete(key);
   }
   await self.clients.claim();
 })()));
-self.addEventListener('fetch', (event) => {
+self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || !isStaticShell(url)) return;
-  event.respondWith(fetch(event.request).then(async (response) => {
-    if (response.ok) {
-      const copy = response.clone();
-      await caches.open(CACHE).then((cache) => cache.put(event.request, copy)).catch(() => undefined);
+  if (event.request.method !== 'GET' || !isStaticShell(url) || event.request.headers?.has('authorization')) return;
+  event.respondWith((async () => {
+    try {
+      const response = await fetch(event.request);
+      if (!expectedMimeMatches(url.pathname, response)) {
+        await evictAsset(url.pathname);
+        return unavailableAsset();
+      }
+      await caches.open(CACHE).then(cache => cache.put(event.request, response.clone())).catch(() => undefined);
+      return response;
+    } catch {
+      try {
+        const cache = await caches.open(CACHE);
+        const cached = await cache.match(url.pathname, { ignoreSearch: true, ignoreVary: true });
+        if (cached && expectedMimeMatches(url.pathname, cached)) return cached;
+        if (cached) await cache.delete(url.pathname, { ignoreVary: true });
+        // An asset URL must never fall back to the HTML app shell, even on navigation.
+        if (event.request.mode === 'navigate' && ['/', '/index.html'].includes(url.pathname)) {
+          const shell = await cache.match('/', { ignoreVary: true });
+          if (shell && expectedMimeMatches('/', shell)) return shell;
+          if (shell) await cache.delete('/', { ignoreVary: true });
+        }
+      } catch { /* Cache failure is unavailable evidence, not valid asset content. */ }
+      return unavailableAsset();
     }
-    return response;
-  }).catch(async () => {
-    const cache = await caches.open(CACHE);
-    const cached = await cache.match(url.pathname, { ignoreSearch: true, ignoreVary: true });
-    if (cached) return cached;
-    if (event.request.mode === 'navigate') return (await cache.match('/', { ignoreVary: true })) || Response.error();
-    return Response.error();
-  }));
+  })());
 });
 
 const PUSH_DB_NAME = '94ai-push-db';

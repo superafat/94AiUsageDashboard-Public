@@ -15,6 +15,14 @@ export interface UsagePeriodAggregate {
   estimatedCostUsd?: number;
 }
 
+export type HistorySourceScope = 'device-local' | 'account-wide' | 'combined' | 'unknown';
+
+export interface HistoryLineage {
+  replacedDeviceId?: string;
+  predecessorDeviceIds?: string[];
+  unverified?: boolean;
+}
+
 export interface UsageHistorySnapshot {
   schemaVersion: 1;
   userId: string;
@@ -24,13 +32,26 @@ export interface UsageHistorySnapshot {
   currency: 'USD';
   periods: { today?: UsagePeriodAggregate; yesterday?: UsagePeriodAggregate; last30Days?: UsagePeriodAggregate };
   daily: DailyUsageAggregate[];
+  sourceScope?: HistorySourceScope;
+  sourceId?: string;
+  sourceRevision?: string;
+  coveredDeviceIds?: string[];
+  lineage?: HistoryLineage;
+  replacedDeviceId?: string;
+  hasConflict?: boolean;
+  conflictReason?: string;
+  uncertainCoverage?: boolean;
 }
 
 export interface UsagePeriodSummary extends UsagePeriodAggregate {
   costComplete: boolean;
   daysWithData: number;
 }
-const HISTORY_FIELDS = new Set(['schemaVersion', 'userId', 'deviceId', 'providerId', 'syncedAt', 'currency', 'periods', 'daily']);
+const HISTORY_FIELDS = new Set([
+  'schemaVersion', 'userId', 'deviceId', 'providerId', 'syncedAt', 'currency', 'periods', 'daily',
+  'sourceScope', 'sourceId', 'sourceRevision', 'coveredDeviceIds', 'lineage', 'replacedDeviceId',
+  'hasConflict', 'conflictReason', 'uncertainCoverage',
+]);
 const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
 
 function object(value: unknown, label: string): Record<string, unknown> {
@@ -80,6 +101,54 @@ export function parseUsageHistorySnapshot(value: unknown): UsageHistorySnapshot 
   if (new Set(daily.map((item) => item.date)).size !== daily.length) throw new Error('history contains duplicate daily dates');
   const periodsInput = object(input.periods, 'history.periods');
   for (const key of Object.keys(periodsInput)) if (!['today', 'yesterday', 'last30Days'].includes(key)) throw new Error(`unknown history period: ${key}`);
+  const validScopes = new Set(['device-local', 'account-wide', 'combined', 'unknown']);
+  const sourceScope = input.sourceScope === undefined ? undefined : input.sourceScope;
+  if (sourceScope !== undefined && (!validScopes.has(sourceScope as string))) {
+    throw new Error('history sourceScope invalid');
+  }
+  const sourceId = input.sourceId === undefined ? undefined : nonEmptyString(input.sourceId, 'history.sourceId');
+  const sourceRevision = input.sourceRevision === undefined ? undefined : nonEmptyString(input.sourceRevision, 'history.sourceRevision');
+  const replacedDeviceId = input.replacedDeviceId === undefined ? undefined : nonEmptyString(input.replacedDeviceId, 'history.replacedDeviceId');
+  let lineage: HistoryLineage | undefined;
+  if (input.lineage !== undefined) {
+    const lineageInput = object(input.lineage, 'history.lineage');
+    for (const key of Object.keys(lineageInput)) {
+      if (!['replacedDeviceId', 'predecessorDeviceIds', 'unverified'].includes(key)) {
+        throw new Error(`unknown history lineage field: ${key}`);
+      }
+    }
+    lineage = {
+      ...(lineageInput.replacedDeviceId === undefined ? {} : { replacedDeviceId: nonEmptyString(lineageInput.replacedDeviceId, 'history.lineage.replacedDeviceId') }),
+      ...(lineageInput.predecessorDeviceIds === undefined ? {} : {
+        predecessorDeviceIds: Array.isArray(lineageInput.predecessorDeviceIds)
+          ? lineageInput.predecessorDeviceIds.map((id, idx) => nonEmptyString(id, `history.lineage.predecessorDeviceIds[${idx}]`))
+          : (() => { throw new Error('history.lineage.predecessorDeviceIds must be an array'); })(),
+      }),
+      ...(lineageInput.unverified === undefined ? {} : {
+        unverified: typeof lineageInput.unverified === 'boolean'
+          ? lineageInput.unverified
+          : (() => { throw new Error('history.lineage.unverified must be a boolean'); })(),
+      }),
+    };
+  }
+
+  const coveredDeviceIds = input.coveredDeviceIds === undefined ? undefined : (
+    Array.isArray(input.coveredDeviceIds)
+      ? input.coveredDeviceIds.map((id, idx) => nonEmptyString(id, `history.coveredDeviceIds[${idx}]`))
+      : (() => { throw new Error('history.coveredDeviceIds must be an array'); })()
+  );
+  const hasConflict = input.hasConflict === undefined ? undefined : (
+    typeof input.hasConflict === 'boolean'
+      ? input.hasConflict
+      : (() => { throw new Error('history.hasConflict must be a boolean'); })()
+  );
+  const conflictReason = input.conflictReason === undefined ? undefined : nonEmptyString(input.conflictReason, 'history.conflictReason');
+  const uncertainCoverage = input.uncertainCoverage === undefined ? undefined : (
+    typeof input.uncertainCoverage === 'boolean'
+      ? input.uncertainCoverage
+      : (() => { throw new Error('history.uncertainCoverage must be a boolean'); })()
+  );
+
   return {
     schemaVersion: 1,
     userId: nonEmptyString(input.userId, 'history.userId'),
@@ -93,6 +162,15 @@ export function parseUsageHistorySnapshot(value: unknown): UsageHistorySnapshot 
       ...(periodsInput.last30Days === undefined ? {} : { last30Days: parsePeriod(periodsInput.last30Days, 'history.periods.last30Days')! }),
     },
     daily: [...daily].sort((a, b) => a.date.localeCompare(b.date)),
+    ...(sourceScope === undefined ? {} : { sourceScope: sourceScope as HistorySourceScope }),
+    ...(sourceId === undefined ? {} : { sourceId }),
+    ...(sourceRevision === undefined ? {} : { sourceRevision }),
+    ...(coveredDeviceIds === undefined ? {} : { coveredDeviceIds }),
+    ...(replacedDeviceId === undefined ? {} : { replacedDeviceId }),
+    ...(lineage === undefined ? {} : { lineage }),
+    ...(hasConflict === undefined ? {} : { hasConflict }),
+    ...(conflictReason === undefined ? {} : { conflictReason }),
+    ...(uncertainCoverage === undefined ? {} : { uncertainCoverage }),
   };
 }
 
@@ -153,6 +231,14 @@ function recentDateKeys(now: Date, count: number): string[] {
 }
 
 export function summarizeHistory(snapshot: UsageHistorySnapshot, period: UsagePeriod, now: Date): UsagePeriodSummary {
+  if (snapshot.hasConflict || snapshot.uncertainCoverage) {
+    return {
+      tokens: 0,
+      costComplete: false,
+      daysWithData: 0,
+    };
+  }
+
   const nowDateKey = localDateKey(now);
   const periodSourceIsCurrent = toLocalDateKey(snapshot.syncedAt) === nowDateKey;
 
@@ -169,7 +255,12 @@ export function summarizeHistory(snapshot: UsageHistorySnapshot, period: UsagePe
     const daily = snapshot.daily.filter((item) => keys.has(item.date));
     const tokens = daily.reduce((sum, item) => sum + item.tokens, 0);
     const estimatedCostUsd = source?.estimatedCostUsd;
-    return { tokens, ...(estimatedCostUsd === undefined ? {} : { estimatedCostUsd }), costComplete: estimatedCostUsd !== undefined, daysWithData: daily.length };
+    return {
+      tokens,
+      ...(estimatedCostUsd === undefined ? {} : { estimatedCostUsd }),
+      costComplete: estimatedCostUsd !== undefined,
+      daysWithData: daily.length,
+    };
   }
 
   const count = period === '7d' ? 7 : period === '90d' ? 90 : 180;

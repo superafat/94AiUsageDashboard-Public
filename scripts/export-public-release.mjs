@@ -125,8 +125,9 @@ export const DEFAULT_EXCLUDE_PATTERNS = [
   /(?:^|\/)\.superpowers(?:\/|$)/,
   // 3. Internal planning and spec documentation
   /(?:^|\/)docs\/superpowers(?:\/|$)/,
-  // 4. Private evidence inventory and test acceptance reports
+  // 4. Private evidence, review and test acceptance reports
   /(?:^|\/)docs\/evidence(?:\/|$)/,
+  /(?:^|\/)docs\/reviews(?:\/|$)/,
   // 5. Environment and secret files (allow only .env.example)
   /(?:^|\/)\.env(?:\.(?!example)[a-zA-Z0-9._-]+)?$/,
   // 6. Local Firebase state and debug logs
@@ -141,6 +142,8 @@ export const DEFAULT_EXCLUDE_PATTERNS = [
   /\.log(?:\..*)?$/,
   // 11. OS metadata
   /(?:^|\/)\.DS_Store$/,
+  // 12. Local agent memory and session state, even without a recognized sensitive pattern
+  /(?:^|\/)\.omc(?:\/|$)/,
 ];
 
 export function isExcludedPath(relPath, customPatterns = DEFAULT_EXCLUDE_PATTERNS) {

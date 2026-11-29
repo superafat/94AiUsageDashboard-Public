@@ -50,11 +50,12 @@ Every direct production dependency declared in root or workspace manifests is it
 | `@testing-library/jest-dom` | `apps/web` | `^6.9.1` | `6.9.1` | `MIT` | **Permissive** | No | `node_modules/@testing-library/jest-dom/LICENSE` |
 | `@testing-library/react` | `apps/web` | `^16.3.3` | `16.3.3` | `MIT` | **Permissive** | No | `node_modules/@testing-library/react/LICENSE` |
 | `@vitejs/plugin-react` | `apps/web` | `^5.2.0` | `5.2.0` | `MIT` | **Permissive** | No | `node_modules/@vitejs/plugin-react/LICENSE` |
-| `firebase` | `apps/web`, `packages/firebase` | `^12.18.0` / `^12.2.0` | `12.18.0` | `Apache-2.0` | **Permissive** | No | `node_modules/firebase/LICENSE` |
+| `firebase` | `apps/web`, `packages/firebase` | `^12.19.0` | `12.19.0` | `Apache-2.0` | **Permissive** | No | `node_modules/firebase/LICENSE` |
 | `jsdom` | `apps/web` | `^26.1.0` | `26.1.0` | `MIT` | **Permissive** | No | `node_modules/jsdom/LICENSE.txt` |
+| `proper-lockfile` | `apps/agent` | `^4.1.2` | `4.1.2` | `MIT` | **Permissive** | No | `node_modules/proper-lockfile/LICENSE` |
 | `react` | `apps/web`, `packages/ui` | `^19.2.8` | `19.2.8` | `MIT` | **Permissive** | No | `node_modules/react/LICENSE` |
 | `react-dom` | `apps/web` | `^19.2.8` | `19.2.8` | `MIT` | **Permissive** | No | `node_modules/react-dom/LICENSE` |
-| `vite` | `apps/web` | `^7.3.6` | `7.3.6` | `MIT` | **Permissive** | No | `node_modules/vite/LICENSE.md` |
+| `vite` | `apps/web` | `^7.3.8` | `7.3.8` | `MIT` | **Permissive** | No | `node_modules/vite/LICENSE.md` |
 
 | `web-push` | `apps/agent` | `3.6.7` | `3.6.7` | `MPL-2.0` | **Review — Approved for this unmodified dependency** | No | `node_modules/web-push/LICENSE` |
 

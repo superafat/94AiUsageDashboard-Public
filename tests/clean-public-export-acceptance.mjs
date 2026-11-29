@@ -44,6 +44,7 @@ export function copyExportedBytes(exportDir, targetDir) {
     '.superpowers',
     'docs/superpowers',
     'docs/evidence',
+    'docs/reviews',
     'node_modules',
   ];
 
