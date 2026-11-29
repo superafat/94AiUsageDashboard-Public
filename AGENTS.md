@@ -1,33 +1,37 @@
-# AGENTS.md — 94AiUsageDashboard
+# 94AiUsageDashboard 專案指引
 
-This document specifies the operational role, boundaries, telemetry truth, and development guardrails for autonomous agents working in `94AiUsageDashboard`.
+全域規則見 `~/.codex/AGENTS.md`；這裡只記錄本專案特有、無法從程式碼直接看出的限制。`tests/docs.test.mjs` 會檢查本檔必須含下列英文關鍵詞，改寫時保留：read-only、DevControl、allocation、reset credits、credentials、Keychain、invented balances、estimates、Reset Credit R2、explicit user confirmation、paired Mac、Journal、automatic reset ... forbidden、device-wide、兩個環境變數名與 `r3_authorization_required`。
 
-## 1. Role and Boundaries
+## 產品定位
 
-- **Read-Only Telemetry Observation**: `94AiUsageDashboard` remains observation-first for account-scoped quotas, usage history, and reset windows. The only bounded mutation exception is the Reset Credit R2 lane defined below.
-- **DevControl Authority**: Work allocation, worker routing, and scheduling decisions belong exclusively to `superafat/94AiDevControl`. `94AiUsageDashboard` does not decide work allocation.
-- **Non-Control**: Dashboard must not launch agents, purchase quota or overage, centrally manage provider credentials, block all development work when telemetry is unavailable, or automatically reset credits.
-- **Reset Credit R2 Bounded Exception**: A Reset Credit command may be relayed only after explicit user confirmation in the Web/PWA and only to a paired Mac whose pinned public key verifies the signed inventory and receipts.
-  - **Release State**: `v0.1.4` remains in DEVELOPMENT; the latest formal public release remains `v0.1.3`.
-  - **Transport vs. Real-Consume Gating**: The R2 transport/runtime lane is enabled via `AI_USAGE_RESET_COMMANDS_ENABLED=1` on the Mac companion (default disabled). Real provider consumption requires an additional R3 rollout gate `AI_USAGE_RESET_REAL_CONSUME_ENABLED=1`. Without both exact flags, new commands fail closed with `code = 'r3_authorization_required'`.
-  - **R3 Real Consumption Unauthorized**: R3 is NOT authorized and NOT enabled in production. Real Reset Credit consumption remains 0. Owner exact transaction approval is strictly required before any R3 real-voucher acceptance. Agents must never instruct normal users to enable the R3 flag.
-  - **Device-Wide Unresolved Interlock**: Before publishing actionable inventory or starting any new provider mutation, the Mac agent scans all account journals for the same `backendId + userId + deviceId`. If any journal contains unresolved work (`executing`, `reconcileRequired=true`, `state=unknown`, or `code=reconcile_required`), all provider mutations across all accounts on that device are blocked, actionable inventory remains absent/invalidated, and commands return signed `reconcile_required` terminal receipts.
-  - **Forbidden Actions**: Automatic reset, automatic retry, silent voucher substitution, browser-side Provider credentials, and unverified key rotation remain strictly forbidden.
-- **Account & Device Isolation**: Synchronization is account-scoped and device-isolated. Unknown, stale, or shared-pool observations must never become invented balances or extra independent reserves.
+- 只讀遙測（read-only telemetry）：帳號範圍的額度、用量歷史與重置時間；唯一受限的寫入是下方的 Reset Credit R2。
+- 不是控制器：不派工（work allocation 屬 `94AiDevControl`）、不啟動代理、不買額度或超額、不集中管理 provider credentials、不自動重置 reset credits、遙測不可用時不阻擋開發。
+- 同步以帳號為範圍、裝置隔離；未知、過期或共用池的觀測不可變成 invented balances 或額外獨立額度。
+- 版本狀態：`v0.1.4` 開發中，最新正式公開 release 仍是 `v0.1.3`（`tests/version-release.test.mjs` 會核對）。
 
-## 2. Privacy & Credential Boundary
+## Reset Credit R2 契約
 
-- **Credential Containment**: Provider credentials (tokens, session cookies, API keys) remain exclusively on the user's Mac and within macOS Keychain.
-- **Sanitized Aggregates Only**: Local Companion synchronizes only authorized, sanitized quota snapshots and daily token/cost aggregates to the user's self-hosted Firebase project.
-- **Strict Prohibitions**: Never synchronize, log, or upload raw prompts, model responses, chat logs, session transcripts, source code, or private local file paths.
-- **Estimated Costs**: Displayed costs are API-equivalent estimates based on local usage counters and model catalog rates. They are estimates, not paid invoices or billing receipts.
-- **Reset Timestamps**: Reaching a reset timestamp indicates reset-awaiting-refresh until upstream replenishment is observed from the provider.
+- R2 指令只能在 Web/PWA 取得 explicit user confirmation 後中繼，且只送到已配對、以固定公鑰驗證簽章 inventory 與回執的 paired Mac。
+- 傳輸與真實消耗分開：Mac companion 需 `AI_USAGE_RESET_COMMANDS_ENABLED=1` 才開 R2 傳輸（預設關），真實 provider 消耗另需 `AI_USAGE_RESET_REAL_CONSUME_ENABLED=1`。缺任一旗標時新指令在任何執行回執、inventory 刪除或 provider 呼叫前即以 `code = 'r3_authorization_required'` 失敗；已記錄終局結果的重播不受影響。
+- R3 在正式環境未授權、未啟用，真實消耗維持 0；任何 R3 真實 voucher 接受都需 Owner 逐筆核准。不要教一般使用者開 R3 旗標。
+- 裝置級（device-wide）未決互鎖：發佈可操作 inventory 或啟動 provider 變更前，Mac 掃描同一 `backendId + userId + deviceId` 的所有帳號 Journal；任一 Journal 有未決工作（`executing`、`reconcileRequired=true`、`state=unknown`、`code=reconcile_required`）時，該裝置所有帳號的 provider 變更都阻擋，可操作 inventory 失效，指令回簽章的 `reconcile_required` 終局回執。
+- 禁止：automatic reset 與 automatic retry are forbidden；靜默替換 voucher、瀏覽器端 provider credentials、未驗證的金鑰輪替也禁止。開發授權不取代上述逐筆確認。
 
-## 3. Multi-Agent Custody & Git Rules
+## 隱私與憑證邊界
 
-- **Worktree Custody**: Work only in the controller-provided isolated workspace or worktree. Never touch unrelated worktrees or concurrent branches.
-- **No Ref Mutation**: AGY must not commit, push, force-push, mutate Git refs or indexes, merge, or create releases unless explicitly requested by the controller.
-- **Test-Driven Development**: TDD is mandatory for every functional change (RED failing test first, then minimal GREEN implementation).
-- **Public/Private Separation**: The private engineering repository remains private. Public distribution is via sanitized, verified exports to `superafat/94AiUsageDashboard-Public`. Store binaries (App Store / Google Play) remain a separate future release, not a claimed current capability.
-- **Zero-Cost GitHub Default**: GitHub Actions / hosted CI and other potentially billable GitHub features are disabled by default. Use local Mac verification (Node/build/tests/Firebase Emulator/Playwright) as the normal gate. Do not enable or run a paid/potentially billable GitHub feature unless the Owner has explicitly approved that exact use after being told why it is necessary and the expected cost/usage impact.
-- **No Automatic Actions**: Repository workflows must not trigger on push or pull request. A dormant manual workflow may be retained only as an exception path and must remain remotely disabled unless a specific Owner approval authorizes one run.
+- Provider credentials（token、session cookie、API key）只留在使用者 Mac 的 macOS Keychain。
+- Local Companion 只同步已授權、去敏的額度快照與每日 token／費用彙總到使用者自己的 Firebase；不得同步、記錄或上傳原始 prompt、模型回應、聊天紀錄、session 原文、原始碼或本機路徑。
+- 顯示費用是本機計數與目錄費率的 API 等值 estimates，不是帳單。到達重置時間只代表等待重新取得，不代表已補回。
+- Provider adapter 不得把 provider 私有格式漏進 React UI；缺資料顯示無資料或省略，不猜 `0` 或 `100`。
+
+## 工具鏈與驗證
+
+- Node 22（`>=22 <23`）、npm workspaces。Firebase Emulator 測試需 Java 21+；`test:rules`、`test:acceptance` 透過 emulator 跑 vitest，`test:e2e` 用 Playwright。
+- 完整本機閘門：`npm run lint`、`npm run typecheck`、`npm test`、`npm run test:rules`、`npm run test:acceptance`、`npm run build`、`npm run test:e2e`、`npm run verify:public-release`。
+- 對安全、授權、金流／資料完整性、簽章指令、額度變更或正式環境的改動，需非作者的獨立審查。
+- 預設分支只經 PR 合併，不直接推、不 force push。
+
+## 發佈與費用邊界
+
+- 工程 repo 維持私有；公開發行只經去敏驗證匯出到 `superafat/94AiUsageDashboard-Public`。商店版（App Store／Google Play）尚未發佈，不是現有能力。
+- GitHub 零費用預設：託管 CI 與可能計費的 GitHub 功能預設關閉，以本機 Mac 驗證為正常閘門。Workflow 不得由 push 或 pull request 觸發；僅保留 `workflow_dispatch` 的休眠手動流程，且需 Owner 針對該次用途明確核准才可執行。

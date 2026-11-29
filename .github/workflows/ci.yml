@@ -28,6 +28,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          check-latest: true
+      - name: Verify Java security baseline
+        run: node scripts/verify-java-security.mjs 21
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run verify:public-ready

@@ -1,8 +1,8 @@
 # 94AiUsageDashboard v0.1.2 Publication & Security Checklist
 
-> **CRITICAL POLICY:** The private development repository stays private permanently.
+> **Historical record — v0.1.2 (2026-09-06).** This documents the gates used for the v0.1.2 release and is not a permanent per-release ritual. The current release gate is `npm run verify:public-ready` (plus `verify:public-release` for an actual public export), applied at the risk the change requires.
 >
-> Owner authorization for public publication was granted on 2026-09-06. Public releases MUST be created only from a verified sanitized clean export in a separate public repository; private Git history must never be pushed or copied into that repository.
+> **CRITICAL POLICY (still current):** The private development repository stays private permanently. Public releases are created only from a sanitized clean export in a separate public repository (`superafat/94AiUsageDashboard-Public`); private Git history must never be pushed or copied into it.
 
 ## Pre-Publication Release Gates
 

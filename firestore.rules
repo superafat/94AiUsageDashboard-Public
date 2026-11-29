@@ -61,7 +61,7 @@ service cloud.firestore {
     }
     function validHistory(uid, deviceId, providerId) {
       let data = request.resource.data;
-      return data.keys().hasOnly(['schemaVersion', 'userId', 'deviceId', 'providerId', 'syncedAt', 'currency', 'periods', 'daily', 'storageVersion', 'chunkCount', 'dayCount'])
+      return data.keys().hasOnly(['schemaVersion', 'userId', 'deviceId', 'providerId', 'syncedAt', 'currency', 'periods', 'daily', 'storageVersion', 'chunkCount', 'dayCount', 'sourceScope', 'sourceId', 'sourceRevision', 'lineage', 'replacedDeviceId', 'coveredDeviceIds', 'hasConflict', 'conflictReason', 'uncertainCoverage'])
         && data.keys().hasAll(['schemaVersion', 'userId', 'deviceId', 'providerId', 'syncedAt', 'currency', 'periods', 'daily'])
         && data.schemaVersion == 1 && data.userId == uid && data.deviceId == deviceId && data.providerId == providerId
         && data.syncedAt is string && data.currency == 'USD'
@@ -69,6 +69,15 @@ service cloud.firestore {
         && (!('today' in data.periods) || validPeriod(data.periods.today))
         && (!('yesterday' in data.periods) || validPeriod(data.periods.yesterday))
         && (!('last30Days' in data.periods) || validPeriod(data.periods.last30Days))
+        && (!('sourceScope' in data) || data.sourceScope in ['device-local', 'account-wide', 'combined', 'unknown'])
+        && (!('sourceId' in data) || (data.sourceId is string && data.sourceId.size() <= 200))
+        && (!('sourceRevision' in data) || (data.sourceRevision is string && data.sourceRevision.size() <= 200))
+        && (!('coveredDeviceIds' in data) || (data.coveredDeviceIds is list && data.coveredDeviceIds.size() <= 64))
+        && (!('replacedDeviceId' in data) || (data.replacedDeviceId is string && data.replacedDeviceId.size() <= 200))
+        && (!('hasConflict' in data) || data.hasConflict is bool)
+        && (!('conflictReason' in data) || (data.conflictReason is string && data.conflictReason.size() <= 100))
+        && (!('uncertainCoverage' in data) || data.uncertainCoverage is bool)
+        && (!('lineage' in data) || data.lineage is map)
         && ((!( 'storageVersion' in data) && !('chunkCount' in data) && !('dayCount' in data) && validDailyChunk(data.daily))
           || (data.storageVersion == 2 && data.daily == []
             && data.dayCount is int && data.dayCount >= 0 && data.dayCount <= 180

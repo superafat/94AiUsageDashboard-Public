@@ -236,7 +236,7 @@ describe('CodexResetAdapter', () => {
               resetType: 'codexRateLimits',
               status: 'available',
               grantedAt: 1789000000,
-              expiresAt: 1790000000,
+              expiresAt: 1900000000,
             },
           ],
         },
@@ -274,7 +274,7 @@ describe('CodexResetAdapter', () => {
         rateLimitResetCredits: {
           availableCount: 1,
           credits: [
-            { id: 'credit_available', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000, title: 'Reset', description: 'Display only' },
+            { id: 'credit_available', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000, title: 'Reset', description: 'Display only' },
             { id: 'credit_unknown', status: 'unknown', resetType: 'unknown', grantedAt: 1789000001, expiresAt: null, title: null, description: null },
           ],
         },
@@ -285,7 +285,7 @@ describe('CodexResetAdapter', () => {
       accountId: 'acc_0154',
       availableCount: 1,
       credits: [
-        { creditId: 'credit_available', status: 'available', resetType: 'codexRateLimits', expiresAt: new Date(1790000000 * 1000).toISOString() },
+        { creditId: 'credit_available', status: 'available', resetType: 'codexRateLimits', expiresAt: new Date(1900000000 * 1000).toISOString() },
         { creditId: 'credit_unknown', status: 'unknown', resetType: 'unknown', expiresAt: null },
       ],
     });
@@ -372,7 +372,7 @@ describe('CodexResetAdapter', () => {
                   resetType: 'codexRateLimits',
                   status: 'available',
                   grantedAt: 1789000000,
-                  expiresAt: 1790000000,
+                  expiresAt: 1900000000,
                 },
               ],
             },
@@ -438,7 +438,7 @@ describe('CodexResetAdapter', () => {
         id: readReq.id,
         result: {
           accountId: 'different_acc_hacked',
-          rateLimitResetCredits: { availableCount: 1, credits: [{ id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 }] },
+          rateLimitResetCredits: { availableCount: 1, credits: [{ id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 }] },
         },
       });
 
@@ -485,7 +485,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'different_credit', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'different_credit', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -533,7 +533,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -588,7 +588,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -720,7 +720,7 @@ describe('CodexResetAdapter', () => {
               status: 'available',
               resetType: 'codexRateLimits',
               grantedAt: 1789000000,
-              expiresAt: 1790000000,
+              expiresAt: 1900000000,
             },
           ],
         },
@@ -831,7 +831,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -922,7 +922,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -973,7 +973,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -1038,7 +1038,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -1104,8 +1104,8 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 2,
             credits: [
-              { id: 'credit_original', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
-              { id: 'credit_MUTATED_RACE', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_original', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
+              { id: 'credit_MUTATED_RACE', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },
@@ -1139,6 +1139,8 @@ describe('CodexResetAdapter', () => {
       accountId: 'acc_target',
       creditId: 'credit_x',
       idempotencyKey: 'idem_123',
+      requestedAt: '2026-09-11T09:00:00.000Z',
+      expiresAt: '2026-10-15T00:00:00.000Z',
     });
 
     try {
@@ -1245,7 +1247,7 @@ describe('CodexResetAdapter', () => {
           rateLimitResetCredits: {
             availableCount: 1,
             credits: [
-              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1790000000 },
+              { id: 'credit_x', status: 'available', resetType: 'codexRateLimits', grantedAt: 1789000000, expiresAt: 1900000000 },
             ],
           },
         },

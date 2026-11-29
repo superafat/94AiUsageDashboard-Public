@@ -4,6 +4,8 @@ import type { AppClientServices } from '@94ai/client';
 import { AppRoot } from '@94ai/ui';
 import { createE2EServices } from './e2e-fixtures';
 import { createWebClientServices } from './services';
+import { registerPwaUpdates } from './pwa-update';
+import './pwa-update.css';
 import '@94ai/ui/styles/tokens.css';
 import '@94ai/ui/styles/app.css';
 
@@ -15,4 +17,4 @@ function servicesForRuntime(): AppClientServices {
 
 const services = servicesForRuntime();
 createRoot(document.getElementById('root')!).render(<StrictMode><AppRoot services={services} /></StrictMode>);
-if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js');
+registerPwaUpdates();

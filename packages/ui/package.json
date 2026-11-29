@@ -11,7 +11,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./styles/tokens.css": "./src/styles/tokens.css",
-    "./styles/app.css": "./src/styles/app.css"
+    "./styles/app.css": "./src/styles/app.css",
+    "./shell": "./src/components/ProductShell.tsx"
   },
   "dependencies": {
     "@94ai/client": "*",

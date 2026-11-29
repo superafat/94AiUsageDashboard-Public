@@ -1,0 +1,21 @@
+#pwa-update-notice {
+  position: fixed;
+  inset: auto 1rem max(1rem, env(safe-area-inset-bottom));
+  z-index: 1000;
+  padding: 1rem;
+  border: 1px solid #b8762e;
+  border-radius: 1rem;
+  background: #fffaf3;
+  color: #46301b;
+  box-shadow: 0 4px 18px #46301b24;
+}
+#pwa-update-notice p { margin: 0 0 .75rem; }
+#pwa-update-notice button {
+  min-height: 44px;
+  padding: .5rem 1rem;
+  border: 1px solid currentColor;
+  border-radius: .5rem;
+  font: inherit;
+  color: inherit;
+  background: white;
+}

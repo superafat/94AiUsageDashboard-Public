@@ -4,14 +4,36 @@ import {
   toLocalDateKey,
   shiftDateKey,
   isWithinCalendarWindow,
+  providerFamilyOf,
   type DailyUsageAggregate,
+  type HistorySourceScope,
   type UsagePeriodAggregate,
 } from '@94ai/core';
+
+const KNOWN_MACHINE_LOCAL_FAMILIES = new Set(['codex', 'claude', 'antigravity', 'opencode']);
+
+export function classifyOpenUsageHistoryScope(providerId: string, note?: string): HistorySourceScope {
+  if (typeof note === 'string' && /Across your Macs/i.test(note)) {
+    return 'combined';
+  }
+  const family = providerFamilyOf(providerId);
+  if (family === 'cursor') {
+    return 'account-wide';
+  }
+  if (KNOWN_MACHINE_LOCAL_FAMILIES.has(family)) {
+    return 'device-local';
+  }
+  return 'unknown';
+}
 
 export interface ProviderHistoryInput {
   providerId: string;
   plan?: string;
   sourceFetchedAt?: string;
+  sourceScope?: HistorySourceScope;
+  sourceId?: string;
+  sourceRevision?: string;
+  coveredDeviceIds?: string[];
   periods: { today?: UsagePeriodAggregate; yesterday?: UsagePeriodAggregate; last30Days?: UsagePeriodAggregate };
   daily: DailyUsageAggregate[];
 }
@@ -195,7 +217,7 @@ function withPeriodCost(period: UsagePeriodAggregate | undefined, value: unknown
   return { ...period, ...(estimatedCostUsd === undefined ? {} : { estimatedCostUsd }) };
 }
 
-export function normalizeLegacyUsageHistory(input: unknown, now: Date): ProviderHistoryInput[] {
+export function normalizeLegacyUsageHistory(input: unknown, now: Date, collectorDeviceId?: string): ProviderHistoryInput[] {
   if (!Array.isArray(input)) throw new Error('invalid OpenUsage legacy usage payload');
   const result: ProviderHistoryInput[] = [];
   const nowDateKey = toLocalDateKey(now);
@@ -251,17 +273,42 @@ export function normalizeLegacyUsageHistory(input: unknown, now: Date): Provider
       ...(last30.length ? { last30Days: withPeriodCost({ tokens: last30.reduce((sum, item) => sum + item.tokens, 0) }, last30Cost)! } : {}),
     };
 
+    const trend = findLine(provider.lines, 'barChart', 'Usage Trend');
+    const sourceScope = classifyOpenUsageHistoryScope(
+      provider.providerId,
+      typeof trend?.note === 'string' ? trend.note : undefined,
+    );
+
+    const coveredDeviceIds = Array.isArray(provider.coveredDeviceIds)
+      ? provider.coveredDeviceIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : undefined;
+
+    let sourceId: string;
+    if (sourceScope === 'device-local') {
+      sourceId = collectorDeviceId ? `${provider.providerId}:device-local:${collectorDeviceId}` : `${provider.providerId}:device-local`;
+    } else if (sourceScope === 'account-wide') {
+      sourceId = `${provider.providerId}:account-wide`;
+    } else if (sourceScope === 'combined') {
+      sourceId = `${provider.providerId}:combined`;
+    } else {
+      sourceId = collectorDeviceId ? `${provider.providerId}:unknown:${collectorDeviceId}` : `${provider.providerId}:unknown`;
+    }
+
     result.push({
       providerId: provider.providerId,
       ...(typeof provider.plan === 'string' ? { plan: provider.plan } : {}),
       ...(typeof provider.fetchedAt === 'string' ? { sourceFetchedAt: provider.fetchedAt } : {}),
+      sourceScope,
+      sourceId,
+      ...(typeof provider.fetchedAt === 'string' ? { sourceRevision: provider.fetchedAt } : {}),
+      ...(coveredDeviceIds && coveredDeviceIds.length > 0 ? { coveredDeviceIds } : {}),
       periods,
       daily: enriched,
     });
   }
   return result;
 }
-export async function readLegacyUsageHistory(fetcher: Fetcher = fetch, now = new Date()): Promise<ProviderHistoryInput[]> {
+export async function readLegacyUsageHistory(fetcher: Fetcher = fetch, now = new Date(), collectorDeviceId?: string): Promise<ProviderHistoryInput[]> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3_000);
   try {
@@ -269,7 +316,7 @@ export async function readLegacyUsageHistory(fetcher: Fetcher = fetch, now = new
     if (!response.ok) throw new Error(`OpenUsage history request failed with HTTP ${response.status}`);
     const text = await response.text();
     if (text.length > MAX_RESPONSE_BYTES) throw new Error('OpenUsage history response too large');
-    return normalizeLegacyUsageHistory(JSON.parse(text) as unknown, now);
+    return normalizeLegacyUsageHistory(JSON.parse(text) as unknown, now, collectorDeviceId);
   } finally {
     clearTimeout(timeout);
   }
