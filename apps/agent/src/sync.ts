@@ -18,7 +18,7 @@ import {
 import { normalizeOpenUsageLimits, readLegacyUsageHistory, type ProviderHistoryInput } from '@94ai/openusage';
 import { createAuthenticatedFirebaseContext, type AgentAuthConfig, type AuthenticatedFirebaseContext } from './auth';
 import { MacOSKeychainCredentialStore, type CredentialStore } from './credential-store';
-import { getOrCreateDeviceId } from './device-id';
+import { getDeviceLineage, getOrCreateDeviceId, type DeviceLineageResult } from './device-id';
 import { buildHistorySnapshot, mergeHistory } from './history-sync';
 import { backgroundSyncInstalled } from './background';
 import { readPreferredLimits } from './engine-select';
@@ -99,9 +99,10 @@ export interface SyncDependencies {
   fetchLimits: (signal?: AbortSignal) => Promise<unknown>;
   writeSnapshot: (auth: AuthenticatedFirebaseContext, snapshot: UsageSnapshot, signal?: AbortSignal) => Promise<void>;
   fetchPreferences?: (auth: AuthenticatedFirebaseContext, signal?: AbortSignal) => Promise<ProviderPreference[]>;
-  fetchHistory?: (signal?: AbortSignal) => Promise<ProviderHistoryInput[]>;
+  fetchHistory?: (signal?: AbortSignal, deviceId?: string) => Promise<ProviderHistoryInput[]>;
   readHistory?: (auth: AuthenticatedFirebaseContext, providerId: string, deviceId: string, signal?: AbortSignal) => Promise<UsageHistorySnapshot | undefined>;
   writeHistory?: (auth: AuthenticatedFirebaseContext, snapshot: UsageHistorySnapshot, signal?: AbortSignal) => Promise<void>;
+  getLineage?: (signal?: AbortSignal) => Promise<DeviceLineageResult>;
   backgroundReady?: (signal?: AbortSignal) => Promise<boolean>;
   writeHealth?: (auth: AuthenticatedFirebaseContext, snapshot: DeviceHealthSnapshot, signal?: AbortSignal) => Promise<void>;
   syncPushNotifications?: (
@@ -222,16 +223,36 @@ export async function runSyncWithDependencies(deps: SyncDependencies): Promise<S
     let historyErrorCode: SyncResult['historyErrorCode'];
     if (deps.fetchHistory && deps.readHistory && deps.writeHistory) {
       try {
-        const incoming = await withTimeout((signal) => deps.fetchHistory!(signal), timeoutMs, 'fetchHistory');
+        const incoming = await withTimeout((signal) => deps.fetchHistory!(signal, deviceId), timeoutMs, 'fetchHistory');
         const eligibleHistory = deps.fetchPreferences
           ? incoming.filter((provider) => {
               const family = providerFamilyOf(provider.providerId);
               return resolveFamilyEnabled(family, preferencesMap);
             })
           : incoming;
+        const lineage = deps.getLineage ? await deps.getLineage() : await getDeviceLineage();
         for (const provider of eligibleHistory) {
           try {
-            const next = buildHistorySnapshot(provider, { userId: auth.uid, deviceId, syncedAt });
+            const rawNext = buildHistorySnapshot(provider, { userId: auth.uid, deviceId, syncedAt });
+            let next = rawNext;
+            if (lineage.verified && lineage.replacedDeviceId) {
+              next = {
+                ...rawNext,
+                replacedDeviceId: lineage.replacedDeviceId,
+                lineage: {
+                  replacedDeviceId: lineage.replacedDeviceId,
+                  ...(lineage.predecessorDeviceIds ? { predecessorDeviceIds: lineage.predecessorDeviceIds } : {}),
+                },
+              };
+            } else if (lineage.unverifiedPredecessors && lineage.unverifiedPredecessors.length > 0) {
+              next = {
+                ...rawNext,
+                lineage: {
+                  predecessorDeviceIds: lineage.unverifiedPredecessors,
+                  unverified: true,
+                },
+              };
+            }
             const previous = await withTimeout((signal) => deps.readHistory!(auth, provider.providerId, deviceId, signal), timeoutMs, `readHistory(${provider.providerId})`);
             await withTimeout((signal) => deps.writeHistory!(auth, mergeHistory(previous, next), signal), timeoutMs, `writeHistory(${provider.providerId})`);
             historyProviderCount += 1;
@@ -366,7 +387,7 @@ export async function runSync(
     fetchLimits: () => readPreferredLimits(),
     fetchPreferences: (auth, signal) => readProviderPreferencesRest(config.firebase.projectId, auth.idToken, auth.uid, fetch, signal),
     writeSnapshot: (auth, snapshot, signal) => writeUsageSnapshotRest(config.firebase.projectId, auth.idToken, snapshot, fetch, signal),
-    fetchHistory: () => readLegacyUsageHistory(),
+    fetchHistory: (_signal, devId) => readLegacyUsageHistory(fetch, undefined, devId),
     readHistory: (auth, providerId, deviceId, signal) => readUsageHistoryRest(config.firebase.projectId, auth.idToken, auth.uid, deviceId, providerId, fetch, signal),
     writeHistory: (auth, snapshot, signal) => writeUsageHistoryRest(config.firebase.projectId, auth.idToken, snapshot, fetch, signal),
     backgroundReady: () => backgroundSyncInstalled(),

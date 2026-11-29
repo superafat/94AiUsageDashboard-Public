@@ -65,6 +65,12 @@ export function assembleUsageHistory(value: unknown, chunkValues: unknown[]): Us
     daily.push(...chunk.daily);
   }
   if (chunks.length !== summary.chunkCount || daily.length !== summary.dayCount) throw new Error('history generation incomplete');
-  return parseUsageHistorySnapshot({ schemaVersion: summary.schemaVersion, userId: summary.userId, deviceId: summary.deviceId,
-    providerId: summary.providerId, syncedAt: summary.syncedAt, currency: summary.currency, periods: summary.periods, daily });
+  const canonicalSummary: Record<string, unknown> = { ...summary };
+  delete canonicalSummary.storageVersion;
+  delete canonicalSummary.chunkCount;
+  delete canonicalSummary.dayCount;
+  return parseUsageHistorySnapshot({
+    ...canonicalSummary,
+    daily,
+  });
 }

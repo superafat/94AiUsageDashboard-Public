@@ -13,6 +13,6 @@
   },
   "dependencies": {
     "@94ai/core": "*",
-    "firebase": "^12.2.0"
+    "firebase": "^12.19.0"
   }
 }

@@ -6,9 +6,21 @@ import { formatSafeError, formatSyncStatus, runSync } from './sync';
 import { formatDoctorHuman, formatDoctorJson, runDoctor } from './doctor';
 import { runSetupStep, runSetupWorkflow } from './setup-actions';
 import { installBackgroundSync, uninstallBackgroundSync } from './background';
+import { runQuotaExportCommand } from './quota-export';
+import { runComputeExportCommand } from './compute-export';
 
 async function main(): Promise<void> {
   const command = process.argv[2];
+
+  // quota-export does not touch Keychain; dispatch before store initialization.
+  if (command === 'quota-export') {
+    await runQuotaExportCommand(process.argv.slice(3));
+    return;
+  }
+  if (command === 'compute-export') {
+    await runComputeExportCommand(process.argv.slice(3));
+    return;
+  }
   const store = new MacOSKeychainCredentialStore();
 
   if (command === 'doctor') {

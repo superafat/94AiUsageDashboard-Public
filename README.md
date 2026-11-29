@@ -222,6 +222,24 @@ npm run verify:public-release
 
 公開發布會經過 Secret scan、Git 歷史稽核、乾淨匯出、Firestore Rules、acceptance、Browser E2E 與 production dependency audit。
 
+## 在七個核心樞紐中的用途
+
+這裡是 **AI 額度情報站**：整理已知的剩餘額度、使用量、資料取得時間與下次重置時間，讓 `94AiDevControl` 有資料可判斷工作分配。誰來施工、用哪個模型與開多少工作，由開發指揮中心決定；本系統不另建一套排程器。
+
+新增的資料輸出入口，會標示過期、重複、跨使用者與互相矛盾的資料。到達預定重置時間，不代表額度已恢復；必須重新取得資料才能確認。「成功輸出」也只表示資料已處理，不代表每筆額度仍有效。
+
+**目前仍不能憑這份輸出自動派工。** 現有資料尚不足以證明每筆額度屬於哪個服務帳號，以及哪些模型共用同一池額度，因此會明確保留「尚未確認」，不把不同時段的上限相加，也不把重置券當成可直接消耗的工作額度。
+
+這個入口只處理先前收集的資料，不讀取登入憑證、不啟動 AI 工具、不使用重置券，也不購買額度。一般使用者不必操作下面的指令；它供已授權的開發代理從專案根目錄呼叫：
+
+```bash
+node --import tsx apps/agent/src/cli.ts quota-export --user-id <id> < snapshots.json
+```
+
+完成標準與接續工作記錄在工作單 #10。新的額度分組驗證、實際資料收集接線與自動派工，不能因為本入口的測試通過就算完成。
+
+工作計算紀錄另由唯讀 `compute-export` 入口匯入，分開保留 AGY 回報 token、API token、CPU/GPU 時間與 Colab 單位；未知價格或帳號綁定不會推算成已知。格式與範例見 [Compute Observation Format](docs/compute-observation-format.md)。
+
 ## 文件
 
 - [Getting Started](docs/getting-started.md)

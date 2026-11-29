@@ -29,6 +29,23 @@ describe('history Firestore storage', () => {
     expect(assembleUsageHistory(stored.summary, stored.chunks)).toEqual(history);
   });
 
+  it('preserves provenance and lineage metadata through storage roundtrip', () => {
+    const withProvenance: UsageHistorySnapshot = {
+      ...history,
+      sourceScope: 'combined',
+      sourceId: 'codex:combined',
+      sourceRevision: '2026-09-06T02:00:00.000Z',
+      replacedDeviceId: 'device-predecessor',
+      lineage: {
+        replacedDeviceId: 'device-predecessor',
+        predecessorDeviceIds: ['device-predecessor'],
+      },
+    };
+    const stored = splitHistoryForStorage(withProvenance);
+    const assembled = assembleUsageHistory(stored.summary, stored.chunks);
+    expect(assembled).toEqual(withProvenance);
+  });
+
   it('rejects extra secret-shaped fields inside a chunk daily row', () => {
     const chunk = splitHistoryForStorage(history).chunks[0]!;
     expect(() => parseHistoryChunk({ ...chunk, daily: [{ ...chunk.daily[0], prompt: 'private' }] })).toThrow(/unknown daily field/i);

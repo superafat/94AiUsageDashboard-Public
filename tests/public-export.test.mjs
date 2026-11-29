@@ -52,6 +52,8 @@ function setupSyntheticRepo() {
   fs.writeFileSync(path.join(tmpDir, 'docs/superpowers/plans/plan.md'), '# Internal Plan\n');
   fs.mkdirSync(path.join(tmpDir, 'docs/evidence'), { recursive: true });
   fs.writeFileSync(path.join(tmpDir, 'docs/evidence/inventory.md'), '# Internal Evidence\n');
+  fs.mkdirSync(path.join(tmpDir, 'docs/reviews'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'docs/reviews/review.md'), '# Internal Review\n');
 
   run('git', ['add', '-f', '.']);
   run('git', ['commit', '-m', 'initial commit']);
@@ -145,6 +147,7 @@ test('exportPublicRelease excludes private evidence, plans, and internal superpo
     // Tracked internal docs must be excluded by policy
     assert.ok(!fs.existsSync(path.join(target.outDir, 'docs/superpowers')), 'docs/superpowers must be excluded');
     assert.ok(!fs.existsSync(path.join(target.outDir, 'docs/evidence')), 'docs/evidence must be excluded');
+    assert.ok(!fs.existsSync(path.join(target.outDir, 'docs/reviews')), 'docs/reviews must be excluded');
 
     // Clean public files must be included
     assert.ok(fs.existsSync(path.join(target.outDir, 'package.json')), 'package.json must be included');
@@ -158,6 +161,46 @@ test('exportPublicRelease excludes private evidence, plans, and internal superpo
 });
 
 
+test('exportPublicRelease excludes tracked local agent session state from files and manifest', () => {
+  const repo = setupSyntheticRepo();
+  const target = makeTempExportTarget('export-local-state-');
+  const stateFiles = [
+    '.omc/project-memory.json',
+    '.omc/state/session-end-jobs/synthetic.json',
+    'apps/agent/.omc/state/session.json',
+  ];
+  const payload = JSON.stringify({ note: 'Synthetic local session state; never public' }) + '\n';
+  const publicFile = '.omc-assets/public-description.json';
+  try {
+    for (const name of stateFiles) {
+      const file = path.join(repo.tmpDir, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, payload);
+    }
+    fs.mkdirSync(path.join(repo.tmpDir, '.omc-assets'));
+    fs.writeFileSync(path.join(repo.tmpDir, publicFile), '{"purpose":"public asset description"}\n');
+    execFileSync('git', ['add', '-f', '--', ...stateFiles, publicFile], { cwd: repo.tmpDir });
+    execFileSync('git', ['commit', '-m', 'add synthetic tracked local state'], { cwd: repo.tmpDir });
+
+    const sourceStatus = execFileSync('git', ['status', '--porcelain'], { cwd: repo.tmpDir, encoding: 'utf8' });
+    const result = exportPublicRelease({ cwd: repo.tmpDir, outDir: target.outDir });
+    assert.equal(result.success, true);
+    const manifest = fs.readFileSync(result.manifestPath, 'utf8');
+    for (const name of stateFiles) {
+      assert.ok(!fs.existsSync(path.join(target.outDir, name)), 'local session state must not be copied');
+      assert.ok(!result.exportedFiles.includes(name), 'local session state must not be selected');
+      assert.ok(!manifest.includes(`  ${name}\n`), 'local session state must not enter the public manifest');
+      assert.equal(fs.readFileSync(path.join(repo.tmpDir, name), 'utf8'), payload, 'private source remains intact');
+    }
+    assert.ok(fs.existsSync(path.join(target.outDir, publicFile)), 'similarly named public paths remain exportable');
+    assert.ok(manifest.includes(`  ${publicFile}\n`));
+    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo.tmpDir, encoding: 'utf8' }), sourceStatus);
+  } finally {
+    repo.cleanup();
+    target.cleanup();
+  }
+});
+
 test('filterExportFiles enforces DEFAULT_EXCLUDE_PATTERNS deterministically', () => {
   assert.ok(DEFAULT_EXCLUDE_PATTERNS.length >= 8, 'must provide comprehensive exclude patterns');
 
@@ -170,6 +213,7 @@ test('filterExportFiles enforces DEFAULT_EXCLUDE_PATTERNS deterministically', ()
     '.superpowers/ledger.json',
     'docs/superpowers/plans/task.md',
     'docs/evidence/inventory.md',
+    'docs/reviews/review.md',
     'docs/getting-started.md',
     'apps/agent/src/cli.ts',
     'firebase-debug.log',

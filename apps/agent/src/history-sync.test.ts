@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { summarizeHistory, type UsageHistorySnapshot } from '@94ai/core';
+import { resolveCanonicalHistorySnapshots, summarizeHistory, type UsageHistorySnapshot } from '@94ai/core';
 import { normalizeLegacyUsageHistory, type ProviderHistoryInput } from '@94ai/openusage';
-import { buildHistorySnapshot, mergeHistory } from './history-sync';
+import { buildHistorySnapshot, mergeHistory, resolveSourceId } from './history-sync';
 
 const previous: UsageHistorySnapshot = {
   schemaVersion: 1, userId: 'alice', deviceId: 'device-1', providerId: 'codex',
@@ -23,12 +23,126 @@ const incoming: ProviderHistoryInput = {
 };
 
 describe('history sync merge', () => {
-  it('uses fresh tokens while preserving last-good daily cost coverage', () => {
-    const next = buildHistorySnapshot(incoming, { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-06T10:00:00.000Z' });
-    const merged = mergeHistory(previous, next);
-    expect(merged.daily.find((item) => item.date === '2026-09-05')).toMatchObject({ tokens: 120, estimatedCostUsd: 1.25, finalized: true });
-    expect(merged.daily.find((item) => item.date === '2026-09-06')).toMatchObject({ tokens: 200, estimatedCostUsd: 2.5, finalized: false });
+  it('drops stale daily cost when incoming tokens change without fresh cost on finalized or current day', () => {
+    const priorWithCurrentDay: UsageHistorySnapshot = {
+      ...previous,
+      daily: [
+        { date: '2026-09-05', tokens: 100, estimatedCostUsd: 1.25, finalized: true },
+        { date: '2026-09-06', tokens: 150, estimatedCostUsd: 1.50, finalized: false },
+      ],
+    };
+    const incomingWithoutPeriodsCost: ProviderHistoryInput = {
+      providerId: 'codex',
+      periods: {},
+      daily: [
+        { date: '2026-09-05', tokens: 120, finalized: true }, // finalized day tokens changed (100 -> 120)
+        { date: '2026-09-06', tokens: 200, finalized: false }, // current day tokens changed (150 -> 200)
+      ],
+    };
+    const next = buildHistorySnapshot(incomingWithoutPeriodsCost, { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-06T10:00:00.000Z' });
+    const merged = mergeHistory(priorWithCurrentDay, next);
+
+    const day5 = merged.daily.find((item) => item.date === '2026-09-05');
+    expect(day5).toMatchObject({ tokens: 120, finalized: true });
+    expect(day5?.estimatedCostUsd).toBeUndefined();
+
+    const day6 = merged.daily.find((item) => item.date === '2026-09-06');
+    expect(day6).toMatchObject({ tokens: 200, finalized: false });
+    expect(day6?.estimatedCostUsd).toBeUndefined();
+
+    // 7d summary: incomplete daily cost results in costComplete = false and undefined cost
+    const summary7d = summarizeHistory(merged, '7d', new Date('2026-09-06T10:00:00.000Z'));
+    expect(summary7d.costComplete).toBe(false);
+    expect(summary7d.estimatedCostUsd).toBeUndefined();
+
+    // 30d summary: without period cost, costComplete must be false and cost undefined
+    const summary30d = summarizeHistory(merged, '30d', new Date('2026-09-06T10:00:00.000Z'));
+    expect(summary30d.costComplete).toBe(false);
+    expect(summary30d.estimatedCostUsd).toBeUndefined();
   });
+
+  it('preserves prior daily cost when incoming tokens exactly match prior tokens', () => {
+    const matchingTokensIncoming: ProviderHistoryInput = {
+      providerId: 'codex',
+      periods: {},
+      daily: [
+        { date: '2026-09-05', tokens: 100, finalized: true }, // tokens match previous (100)
+      ],
+    };
+    const next = buildHistorySnapshot(matchingTokensIncoming, { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-06T10:00:00.000Z' });
+    const merged = mergeHistory(previous, next);
+    const day5 = merged.daily.find((item) => item.date === '2026-09-05');
+    expect(day5).toMatchObject({ tokens: 100, estimatedCostUsd: 1.25, finalized: true });
+  });
+
+  it('discards prior daily cost when sourceRevision changes even if tokens are identical', () => {
+    const priorWithRev: UsageHistorySnapshot = {
+      ...previous,
+      sourceRevision: '2026-09-05T10:00:00.000Z',
+      daily: [
+        { date: '2026-09-05', tokens: 100, estimatedCostUsd: 1.25, finalized: true },
+      ],
+    };
+    const incomingNewRev: ProviderHistoryInput = {
+      providerId: 'codex',
+      sourceRevision: '2026-09-06T10:00:00.000Z', // revision changed!
+      periods: {},
+      daily: [
+        { date: '2026-09-05', tokens: 100, finalized: true }, // identical tokens (100) but no fresh cost
+      ],
+    };
+    const next = buildHistorySnapshot(incomingNewRev, { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-06T10:00:00.000Z' });
+    const merged = mergeHistory(priorWithRev, next);
+    const day5 = merged.daily.find((item) => item.date === '2026-09-05');
+    expect(day5).toMatchObject({ tokens: 100, finalized: true });
+    // Cost must NOT be carried over from older revision!
+    expect(day5?.estimatedCostUsd).toBeUndefined();
+
+    const summary7d = summarizeHistory(merged, '7d', new Date('2026-09-06T10:00:00.000Z'));
+    expect(summary7d.costComplete).toBe(false);
+    expect(summary7d.estimatedCostUsd).toBeUndefined();
+
+    const summary30d = summarizeHistory(merged, '30d', new Date('2026-09-06T10:00:00.000Z'));
+    expect(summary30d.costComplete).toBe(false);
+    expect(summary30d.estimatedCostUsd).toBeUndefined();
+  });
+
+  it('discards prior daily cost when sourceId changes even if sourceRevision and tokens are identical', () => {
+    const rev = '2026-09-06T10:00:00.000Z';
+    const priorWithSourceA: UsageHistorySnapshot = {
+      ...previous,
+      sourceId: 'codex:device-local:mac-a',
+      sourceRevision: rev,
+      daily: [
+        { date: '2026-09-05', tokens: 100, estimatedCostUsd: 1.25, finalized: true },
+      ],
+    };
+    const incomingSourceB: ProviderHistoryInput = {
+      providerId: 'codex',
+      sourceId: 'codex:device-local:mac-b', // sourceId changed!
+      sourceRevision: rev, // same revision!
+      periods: {},
+      daily: [
+        { date: '2026-09-05', tokens: 100, finalized: true }, // identical tokens, missing cost
+      ],
+    };
+    const next = buildHistorySnapshot(incomingSourceB, { userId: 'alice', deviceId: 'device-1', syncedAt: rev });
+    const merged = mergeHistory(priorWithSourceA, next);
+    const day5 = merged.daily.find((item) => item.date === '2026-09-05');
+    expect(day5).toMatchObject({ tokens: 100, finalized: true });
+    // Cost must NOT be carried over into a different source identity!
+    expect(day5?.estimatedCostUsd).toBeUndefined();
+
+    const summary7d = summarizeHistory(merged, '7d', new Date(rev));
+    expect(summary7d.costComplete).toBe(false);
+    expect(summary7d.estimatedCostUsd).toBeUndefined();
+
+    const summary30d = summarizeHistory(merged, '30d', new Date(rev));
+    expect(summary30d.costComplete).toBe(false);
+    expect(summary30d.estimatedCostUsd).toBeUndefined();
+  });
+
+
 
   it('retains a rolling 180-day calendar horizon without inventing missing days', () => {
     // Reference date: 2026-09-12T10:00:00.000Z
@@ -275,6 +389,176 @@ describe('history sync merge', () => {
       // Cost must be undefined (costComplete = false), absolutely NO stale $500 cost leakage!
       expect(summary.estimatedCostUsd).toBeUndefined();
       expect(summary.costComplete).toBe(false);
+    });
+  });
+
+  describe('resolveSourceId canonicalization', () => {
+    it('canonicalizes missing or generic device-local sourceId using deviceId', () => {
+      expect(resolveSourceId({ providerId: 'codex', sourceScope: 'device-local' }, 'mac-1'))
+        .toBe('codex:device-local:mac-1');
+      expect(resolveSourceId({ providerId: 'codex', sourceScope: 'device-local', sourceId: 'codex:device-local' }, 'mac-1'))
+        .toBe('codex:device-local:mac-1');
+    });
+
+    it('preserves already-bound or explicit device-local dataset IDs', () => {
+      expect(resolveSourceId({ providerId: 'codex', sourceScope: 'device-local', sourceId: 'codex:device-local:mac-custom' }, 'mac-1'))
+        .toBe('codex:device-local:mac-custom');
+      expect(resolveSourceId({ providerId: 'codex', sourceScope: 'device-local', sourceId: 'codex:cluster-west' }, 'mac-1'))
+        .toBe('codex:cluster-west');
+    });
+
+    it('canonicalizes missing or generic unknown sourceId using deviceId', () => {
+      expect(resolveSourceId({ providerId: 'copilot', sourceScope: 'unknown' }, 'mac-2'))
+        .toBe('copilot:unknown:mac-2');
+      expect(resolveSourceId({ providerId: 'copilot', sourceScope: 'unknown', sourceId: 'copilot:unknown' }, 'mac-2'))
+        .toBe('copilot:unknown:mac-2');
+    });
+
+    it('preserves already-bound or explicit unknown dataset IDs', () => {
+      expect(resolveSourceId({ providerId: 'copilot', sourceScope: 'unknown', sourceId: 'copilot:cluster-east' }, 'mac-2'))
+        .toBe('copilot:cluster-east');
+    });
+
+    it('keeps account-wide identities collector-independent', () => {
+      expect(resolveSourceId({ providerId: 'cursor', sourceScope: 'account-wide' }, 'mac-1'))
+        .toBe('cursor:account-wide');
+      expect(resolveSourceId({ providerId: 'cursor', sourceScope: 'account-wide', sourceId: 'cursor:account-wide' }, 'mac-1'))
+        .toBe('cursor:account-wide');
+      expect(resolveSourceId({ providerId: 'cursor', sourceScope: 'account-wide', sourceId: 'cursor:enterprise' }, 'mac-1'))
+        .toBe('cursor:enterprise');
+    });
+
+    it('keeps combined identities collector-independent', () => {
+      expect(resolveSourceId({ providerId: 'codex', sourceScope: 'combined' }, 'mac-1'))
+        .toBe('codex:combined');
+      expect(resolveSourceId({ providerId: 'codex', sourceScope: 'combined', sourceId: 'codex:combined' }, 'mac-1'))
+        .toBe('codex:combined');
+    });
+
+    it('preserves existing sourceId or undefined when sourceScope is missing', () => {
+      expect(resolveSourceId({ providerId: 'codex' }, 'mac-1')).toBeUndefined();
+      expect(resolveSourceId({ providerId: 'codex', sourceId: 'custom-id' }, 'mac-1')).toBe('custom-id');
+    });
+  });
+
+  describe('end-to-end adapter -> agent -> storage -> core integration', () => {
+    it('propagates coveredDeviceIds through adapter, agent, JSON storage, and resolves additive independent locals', () => {
+      const now = new Date('2026-09-23T12:00:00.000Z');
+      // 1. Adapter receives legacy payload with coveredDeviceIds
+      const legacyPayload = [
+        {
+          providerId: 'codex',
+          fetchedAt: '2026-09-23T10:00:00.000Z',
+          coveredDeviceIds: ['mac-a', 'mac-b'],
+          lines: [
+            { type: 'text', label: 'Today', value: '$2.00 · 2M tokens' },
+            { type: 'barChart', label: 'Usage Trend', note: 'Across your Macs', points: [
+              { date: '2026-09-23', value: 2_000_000 },
+            ] },
+          ],
+        },
+      ];
+      const adapterOutputs = normalizeLegacyUsageHistory(legacyPayload, now, 'mac-a');
+      expect(adapterOutputs).toHaveLength(1);
+      expect(adapterOutputs[0]!.sourceScope).toBe('combined');
+      expect(adapterOutputs[0]!.coveredDeviceIds).toEqual(['mac-a', 'mac-b']);
+
+      // 2. Agent builds snapshot from adapter output
+      const agentSnapshotA = buildHistorySnapshot(adapterOutputs[0]!, {
+        userId: 'alice',
+        deviceId: 'mac-a',
+        syncedAt: '2026-09-23T10:05:00.000Z',
+      });
+      expect(agentSnapshotA.coveredDeviceIds).toEqual(['mac-a', 'mac-b']);
+
+      // 3. Storage serialization round-trip (e.g. Firestore / JSON document)
+      const storedSnapshotA: UsageHistorySnapshot = JSON.parse(JSON.stringify(agentSnapshotA));
+
+      // Independent local mac-c snapshot
+      const localSnapshotC = buildHistorySnapshot({
+        providerId: 'codex',
+        sourceScope: 'device-local',
+        daily: [{ date: '2026-09-23', tokens: 500_000, estimatedCostUsd: 0.5, finalized: false }],
+        periods: { today: { tokens: 500_000, estimatedCostUsd: 0.5 } },
+      }, {
+        userId: 'alice',
+        deviceId: 'mac-c',
+        syncedAt: '2026-09-23T10:05:00.000Z',
+      });
+      const storedSnapshotC: UsageHistorySnapshot = JSON.parse(JSON.stringify(localSnapshotC));
+
+      // 4. Core domain resolution
+      const canonical = resolveCanonicalHistorySnapshots([storedSnapshotA, storedSnapshotC], { now });
+      expect(canonical).toHaveLength(2);
+      expect(canonical.some((c) => c.deviceId === 'mac-a')).toBe(true);
+      expect(canonical.some((c) => c.deviceId === 'mac-c')).toBe(true);
+
+      const totalTokens = canonical.reduce((sum, c) => sum + summarizeHistory(c, '7d', now).tokens, 0);
+      expect(totalTokens).toBe(2_500_000);
+    });
+
+    it('detects payload_mismatch end-to-end when same revision has conflicting daily payload under same cohort', () => {
+      const now = new Date('2026-09-23T12:00:00.000Z');
+      const rev = '2026-09-23T10:00:00.000Z';
+      const snap1 = buildHistorySnapshot({
+        providerId: 'codex',
+        sourceScope: 'combined',
+        sourceRevision: rev,
+        coveredDeviceIds: ['mac-a', 'mac-b'],
+        daily: [{ date: '2026-09-23', tokens: 1_000_000, finalized: false }],
+        periods: {},
+      }, { userId: 'alice', deviceId: 'mac-a', syncedAt: rev });
+
+      const snap2 = buildHistorySnapshot({
+        providerId: 'codex',
+        sourceScope: 'combined',
+        sourceRevision: rev,
+        coveredDeviceIds: ['mac-a', 'mac-b'],
+        daily: [{ date: '2026-09-23', tokens: 2_000_000, finalized: false }], // conflicting tokens
+        periods: {},
+      }, { userId: 'alice', deviceId: 'mac-b', syncedAt: rev });
+
+      const stored1: UsageHistorySnapshot = JSON.parse(JSON.stringify(snap1));
+      const stored2: UsageHistorySnapshot = JSON.parse(JSON.stringify(snap2));
+
+      const canonical = resolveCanonicalHistorySnapshots([stored1, stored2], { now });
+      expect(canonical).toHaveLength(1);
+      expect(canonical[0]!.hasConflict).toBe(true);
+      expect(canonical[0]!.conflictReason).toBe('payload_mismatch');
+      expect(summarizeHistory(canonical[0]!, '7d', now).tokens).toBe(0);
+    });
+
+    it('detects ambiguous_overlap end-to-end when combined cohorts have overlapping devices', () => {
+      const now = new Date('2026-09-23T12:00:00.000Z');
+      const rev = '2026-09-23T10:00:00.000Z';
+      const snap1 = buildHistorySnapshot({
+        providerId: 'codex',
+        sourceScope: 'combined',
+        sourceRevision: rev,
+        coveredDeviceIds: ['mac-a', 'mac-b'],
+        daily: [{ date: '2026-09-23', tokens: 1_000_000, finalized: false }],
+        periods: {},
+      }, { userId: 'alice', deviceId: 'mac-a', syncedAt: rev });
+
+      const snap2 = buildHistorySnapshot({
+        providerId: 'codex',
+        sourceScope: 'combined',
+        sourceRevision: rev,
+        coveredDeviceIds: ['mac-a', 'mac-c'], // overlapping on mac-a!
+        daily: [{ date: '2026-09-23', tokens: 1_000_000, finalized: false }],
+        periods: {},
+      }, { userId: 'alice', deviceId: 'mac-b', syncedAt: rev });
+
+      const stored1: UsageHistorySnapshot = JSON.parse(JSON.stringify(snap1));
+      const stored2: UsageHistorySnapshot = JSON.parse(JSON.stringify(snap2));
+
+      const canonical = resolveCanonicalHistorySnapshots([stored1, stored2], { now });
+      expect(canonical.length).toBeGreaterThanOrEqual(1);
+      for (const item of canonical) {
+        expect(item.hasConflict).toBe(true);
+        expect(item.uncertainCoverage).toBe(true);
+        expect(item.conflictReason).toBe('ambiguous_overlap');
+      }
     });
   });
 });

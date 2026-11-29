@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { resolveCanonicalHistorySnapshots, type UsageHistorySnapshot } from '@94ai/core';
 import { formatSafeError, formatSyncStatus, hasUnresolvedResetJournalsForDevice, runSyncWithDependencies, serializeSafeSnapshot } from './sync';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -722,4 +723,116 @@ it('runs syncResetCommands successfully without error code', async () => {
   expect(resetCalledWith).toEqual({ uid: 'alice', deviceId: 'device-1' });
   expect(result.providerCount).toBe(1);
   expect(result.resetCommandErrorCode).toBeUndefined();
+});
+
+describe('real sync path collector identity propagation', () => {
+  it('propagates resolved deviceId to deps.fetchHistory and canonicalizes sourceId', async () => {
+    let capturedDeviceId: string | undefined;
+    const writtenSnapshots: UsageHistorySnapshot[] = [];
+
+    await runSyncWithDependencies({
+      now: () => new Date('2026-09-23T10:00:00.000Z'),
+      getDeviceId: async () => 'mac-collector-1',
+      getAuthContext: async () => ({ uid: 'user-1', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v1', providers: {}, errors: [] }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async (_signal, deviceId) => {
+        capturedDeviceId = deviceId;
+        return [
+          {
+            providerId: 'codex',
+            sourceScope: 'device-local',
+            // Generic sourceId that an unconfigured or legacy source might provide
+            sourceId: 'codex:device-local',
+            sourceRevision: '2026-09-23T01:00:00.000Z',
+            periods: { today: { tokens: 100 } },
+            daily: [{ date: '2026-09-23', tokens: 100, finalized: false }],
+          },
+        ];
+      },
+      readHistory: async () => undefined,
+      writeHistory: async (_auth, snapshot) => {
+        writtenSnapshots.push(snapshot);
+      },
+    });
+
+    // 1. Proves real runSync / runSyncWithDependencies propagates collector identity to fetchHistory
+    expect(capturedDeviceId).toBe('mac-collector-1');
+
+    // 2. Proves buildHistorySnapshot canonicalizes generic sourceId using resolved deviceId
+    expect(writtenSnapshots).toHaveLength(1);
+    expect(writtenSnapshots[0]!.sourceId).toBe('codex:device-local:mac-collector-1');
+  });
+
+  it('keeps two independent Macs with same codex sourceRevision additive and duplicate idempotent', async () => {
+    const fetchedAt = '2026-09-23T01:00:00.000Z';
+    const writtenA: UsageHistorySnapshot[] = [];
+    const writtenB: UsageHistorySnapshot[] = [];
+
+    // Sync from device-a
+    await runSyncWithDependencies({
+      now: () => new Date('2026-09-23T10:00:00.000Z'),
+      getDeviceId: async () => 'device-a',
+      getAuthContext: async () => ({ uid: 'user-1', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v1', providers: {}, errors: [] }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async () => [
+        {
+          providerId: 'codex',
+          sourceScope: 'device-local',
+          sourceRevision: fetchedAt,
+          periods: { today: { tokens: 200 } },
+          daily: [{ date: '2026-09-23', tokens: 200, finalized: false }],
+        },
+      ],
+      readHistory: async () => undefined,
+      writeHistory: async (_auth, snapshot) => {
+        writtenA.push(snapshot);
+      },
+    });
+
+    // Sync from device-b
+    await runSyncWithDependencies({
+      now: () => new Date('2026-09-23T10:00:01.000Z'),
+      getDeviceId: async () => 'device-b',
+      getAuthContext: async () => ({ uid: 'user-1', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v1', providers: {}, errors: [] }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async () => [
+        {
+          providerId: 'codex',
+          sourceScope: 'device-local',
+          sourceRevision: fetchedAt,
+          periods: { today: { tokens: 100 } },
+          daily: [{ date: '2026-09-23', tokens: 100, finalized: false }],
+        },
+      ],
+      readHistory: async () => undefined,
+      writeHistory: async (_auth, snapshot) => {
+        writtenB.push(snapshot);
+      },
+    });
+
+    expect(writtenA).toHaveLength(1);
+    expect(writtenB).toHaveLength(1);
+    const snapA = writtenA[0]!;
+    const snapB = writtenB[0]!;
+
+    // Produced UsageHistorySnapshots must have distinct sourceIds
+    expect(snapA.sourceId).toBe('codex:device-local:device-a');
+    expect(snapB.sourceId).toBe('codex:device-local:device-b');
+    expect(snapA.sourceId).not.toBe(snapB.sourceId);
+
+    // resolveCanonicalHistorySnapshots must keep both additive
+    const canonical = resolveCanonicalHistorySnapshots([snapA, snapB], { now: new Date('2026-09-23T12:00:00.000Z') });
+    expect(canonical).toHaveLength(2);
+    const totalTokens = canonical.reduce((sum, s) => sum + s.daily.reduce((dSum, d) => dSum + d.tokens, 0), 0);
+    expect(totalTokens).toBe(300);
+
+    // Duplicate callback from the same device/revision remains idempotent
+    const withDuplicate = resolveCanonicalHistorySnapshots([snapA, snapB, snapA], { now: new Date('2026-09-23T12:00:00.000Z') });
+    expect(withDuplicate).toHaveLength(2);
+    const totalTokensWithDup = withDuplicate.reduce((sum, s) => sum + s.daily.reduce((dSum, d) => dSum + d.tokens, 0), 0);
+    expect(totalTokensWithDup).toBe(300);
+  });
 });
