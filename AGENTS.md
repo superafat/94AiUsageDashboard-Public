@@ -1,11 +1,11 @@
 # 94AiUsageDashboard 專案指引
 
-全域規則見 `~/.codex/AGENTS.md`；這裡只記錄本專案特有、無法從程式碼直接看出的限制。`tests/docs.test.mjs` 會檢查本檔必須含下列英文關鍵詞，改寫時保留：read-only、DevControl、allocation、reset credits、credentials、Keychain、invented balances、estimates、Reset Credit R2、explicit user confirmation、paired Mac、Journal、automatic reset ... forbidden、device-wide、兩個環境變數名與 `r3_authorization_required`。
+跨專案共用規範與技能登記以 `superafat/Darli-DevOS`（`AGENTS.md` 與 `packages/control/docs/policies/github-first-owner-handoff.md`）為準；日常開發使用 Codex、AGY、Claude Code，所有工作須完成適用驗證、核對本機與遠端狀態，並將結果／證據／未完事項與下一步交接至本倉 GitHub Issue／PR 且回讀確認才算完成。這裡只記錄本專案特有、無法從程式碼直接看出的限制。`tests/docs.test.mjs` 會檢查本檔必須含下列英文關鍵詞，改寫時保留：read-only、DevControl、allocation、reset credits、credentials、Keychain、invented balances、estimates、Reset Credit R2、explicit user confirmation、paired Mac、Journal、automatic reset ... forbidden、device-wide、兩個環境變數名與 `r3_authorization_required`。
 
 ## 產品定位
 
 - 只讀遙測（read-only telemetry）：帳號範圍的額度、用量歷史與重置時間；唯一受限的寫入是下方的 Reset Credit R2。
-- 不是控制器：不派工（work allocation 屬 `94AiDevControl`）、不啟動代理、不買額度或超額、不集中管理 provider credentials、不自動重置 reset credits、遙測不可用時不阻擋開發。
+- 不是控制器：不派工（work allocation 屬 `superafat/Darli-DevOS` 等 DevControl 控管中樞）、不啟動代理、不買額度或超額、不集中管理 provider credentials、不自動重置 reset credits、遙測不可用時不阻擋開發。
 - 同步以帳號為範圍、裝置隔離；未知、過期或共用池的觀測不可變成 invented balances 或額外獨立額度。
 - 版本狀態：`v0.1.4` 開發中，最新正式公開 release 仍是 `v0.1.3`（`tests/version-release.test.mjs` 會核對）。
 
