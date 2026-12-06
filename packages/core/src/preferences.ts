@@ -80,6 +80,8 @@ export function isKnownProviderFamily(family: string): family is KnownProviderFa
 
 export function providerFamilyOf(providerId: string): string {
   const normalized = providerId.trim().toLowerCase();
+  const accountSuffix = /\.ou2\.[0-9a-f]{32}$/.exec(normalized);
+  if (accountSuffix) return normalized.slice(0, accountSuffix.index);
   const atIndex = normalized.indexOf('@');
   const base = atIndex >= 0 ? normalized.slice(0, atIndex) : normalized;
   return base;

@@ -322,14 +322,6 @@ export function exportPublicRelease(options = {}) {
     throw new Error('Export blocked: working tree has tracked or staged uncommitted changes');
   }
 
-  // Step 1: Pre-export source tree audit - fail closed if blockers exist
-  const treeFindings = auditPublicTree(repoCwd, options);
-  const treeBlockers = treeFindings.filter((f) => f.severity === 'BLOCKER');
-  if (treeBlockers.length > 0) {
-    const summary = treeBlockers.map((f) => `[${f.category}] ${f.path}: ${f.detail}`).join('\n');
-    throw new Error(`Export blocked: source tree audit found ${treeBlockers.length} blockers:\n${summary}`);
-  }
-
   // Step 2: Resolve source commit SHA bound strictly to exact Git HEAD
   let actualHead;
   try {
@@ -344,9 +336,19 @@ export function exportPublicRelease(options = {}) {
 
   // Step 3: Candidate files strictly from git ls-files bound strictly to tracked set
   let actualTracked;
+  const trackedModes = new Map();
   try {
-    const output = execFileSync('git', ['ls-files', '-z'], { cwd: repoCwd, encoding: 'utf8' });
-    actualTracked = output.split('\0').filter(Boolean);
+    const output = execFileSync('git', ['ls-files', '--stage', '-z'], { cwd: repoCwd, encoding: 'utf8' });
+    for (const entry of output.split('\0').filter(Boolean)) {
+      const tab = entry.indexOf('\t');
+      const [mode, , stage] = entry.slice(0, tab).split(' ');
+      const relPath = entry.slice(tab + 1);
+      if (tab < 0 || stage !== '0' || !relPath || trackedModes.has(relPath)) {
+        throw new Error('unexpected or unmerged index entry');
+      }
+      trackedModes.set(relPath, mode);
+    }
+    actualTracked = [...trackedModes.keys()];
   } catch (err) {
     throw new Error(`git ls-files failed in ${repoCwd}: ${err.message}`);
   }
@@ -361,6 +363,36 @@ export function exportPublicRelease(options = {}) {
   // Step 4: Apply explicit reviewed include/exclude policy
   const excludePatterns = options.excludePatterns ?? DEFAULT_EXCLUDE_PATTERNS;
   const exportedRelFiles = filterExportFiles(candidateFiles, excludePatterns);
+
+  // Reject unsafe source paths before auditing file contents or creating the
+  // output. The audit inspects symlink text, but copyFileSync dereferences links.
+  // Check ancestors of all tracked paths because the audit also visits exclusions.
+  for (const relPath of candidateFiles) {
+    const parts = relPath.split('/');
+    let ancestor = repoCwd;
+    for (const part of parts.slice(0, -1)) {
+      ancestor = path.join(ancestor, part);
+      const stat = fs.lstatSync(ancestor);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error(`Export blocked: symlink or non-directory source ancestor: ${relPath}`);
+      }
+    }
+  }
+  for (const relPath of exportedRelFiles) {
+    const mode = trackedModes.get(relPath);
+    const stat = fs.lstatSync(path.join(repoCwd, relPath));
+    if ((mode !== '100644' && mode !== '100755') || !stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(`Export blocked: symlink or non-regular tracked source: ${relPath}`);
+    }
+  }
+
+  // Pre-export source tree audit - fail closed if blockers exist
+  const treeFindings = auditPublicTree(repoCwd, options);
+  const treeBlockers = treeFindings.filter((f) => f.severity === 'BLOCKER');
+  if (treeBlockers.length > 0) {
+    const summary = treeBlockers.map((f) => `[${f.category}] ${f.path}: ${f.detail}`).join('\n');
+    throw new Error(`Export blocked: source tree audit found ${treeBlockers.length} blockers:\n${summary}`);
+  }
 
   // Step 5: Clean and prepare destination directory
   if (isUnsafeExportDirectory(outDir, repoCwd)) {

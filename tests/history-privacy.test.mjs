@@ -15,5 +15,5 @@ test('history fixture and persistence boundary contain aggregate fields only', (
   assert.doesNotMatch(historySection, /prompt|response|access[_-]?token|refresh[_-]?token|\/Users\//i);
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   assert.match(rules, /validDailyUsage/);
-  assert.match(rules, /hasOnly\(\['date', 'tokens', 'estimatedCostUsd', 'finalized'\]\)/);
+  assert.match(rules, /hasOnly\(\['date', 'tokens', 'estimatedCostUsd', 'finalized', 'completeness', 'completenessReason', 'conflict', 'carriedFrom'\]\)/);
 });

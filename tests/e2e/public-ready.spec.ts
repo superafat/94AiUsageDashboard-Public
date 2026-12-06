@@ -36,9 +36,27 @@ test('settings opens version updates and the mobile update view does not overflo
   await page.getByRole('button', { name: '設定', exact: true }).last().click();
   await page.getByRole('button', { name: /更新與公告/ }).click();
   await expect(page.getByRole('heading', { name: '更新與公告' })).toBeVisible();
-  await expect(page.getByText('v0.1.4')).toBeVisible();
-  await expect(page.getByText('目前開發版本', { exact: true })).toBeVisible();
-  await expect(page.getByText(/推播通知現在會標示可確認的 AI 來源與額度種類/)).toBeVisible();
+  await expect(page.getByText('v0.1.5')).toBeVisible();
+  await expect(page.getByText(/支援來源可檢視最多 180 天/)).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(0);
+});
+
+test('signed-out landing keeps the demo synthetic and carries English into release updates', async ({ page }) => {
+  await page.goto('/?fixture=signed-out');
+  await page.getByRole('button', { name: 'English' }).click();
+  await expect(page.getByRole('heading', { name: 'See your AI quota at a glance' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Install with AI' })).toHaveAttribute('href', /blob\/v0\.1\.5\/AI_INSTALL\.md$/);
+  await page.getByRole('button', { name: 'Try demo' }).click();
+  await page.getByRole('button', { name: 'Weekly quota' }).click();
+  await expect(page.getByText('72%', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Unavailable' }).click();
+  await expect(page.getByText('No data from this source')).toBeVisible();
+  await expect(page.getByRole('meter')).toHaveCount(0);
+  await expect(page.getByText(/uses synthetic data/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(await page.evaluate(() => window.innerWidth));
+  await page.getByRole('button', { name: 'See all updates' }).click();
+  await expect(page.getByRole('heading', { name: 'Release updates' })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to home' }).click();
+  await expect(page.getByRole('heading', { name: 'See your AI quota at a glance' })).toBeVisible();
 });

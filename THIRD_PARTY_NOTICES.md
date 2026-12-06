@@ -7,13 +7,41 @@
 
 ## 1. OpenUsage
 
-94AiUsageDashboard 使用 OpenUsage 作為獨立安裝的受管理本機資料引擎。目前額度優先使用 OpenUsage CLI，必要時使用 loopback HTTP fallback；歷史 Token／估算費用經隔離的本機 history adapter。本 repo 不 fork、不內嵌 OpenUsage 原始碼，也不代表 OpenUsage 作者對本專案背書。
+94AiUsageDashboard 使用 OpenUsage 作為獨立安裝的受管理本機資料引擎。目前額度優先使用 OpenUsage CLI，必要時使用 loopback HTTP fallback；歷史 Token／估算費用經隔離的本機 history adapter。本 repo 不 fork、不內嵌 OpenUsage 原始碼（下方「移植的 Antigravity 解析邏輯」所列的欄位配置與掃描方式除外），也不代表 OpenUsage 作者對本專案背書。
 
 - **Upstream Repository:** https://github.com/robinebers/openusage
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2026 Robin Ebers
 
 OpenUsage 的授權條款以其原始 repository 內的 `LICENSE` 為準。
+
+### 移植的 Antigravity 解析邏輯 (Ported Antigravity Decoder Logic)
+
+`packages/openusage/src/antigravity-proto.ts` 與 `packages/openusage/src/antigravity-history.ts` 以 TypeScript 移植 OpenUsage v0.7.14 的 `AntigravityProtoDecoder.swift` 與 `AntigravityDbUsageScanner.swift` 中的 protobuf 欄位配置、書籤列判斷、`steps.metadata` 時間回退、超大 blob 略過與多 store 去重方式。該發現與原始實作來自 FelixIsaac（openusage#1058、openusage#1120）。移植部分依下列 MIT 授權條款使用：
+
+```text
+MIT License
+
+Copyright (c) 2026 Robin Ebers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ### 商標與獨立第三方邊界 (Trademark & Independent Third-Party Boundary)
 

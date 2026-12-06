@@ -198,3 +198,48 @@ it('summarizes 90d and 180d periods using real available rows only', () => {
     expect(isWithinCalendarWindow('2026-08-06', '2026-09-05', 30)).toBe(false);
   });
 });
+
+describe('daily completeness markers', () => {
+  const base = { ...snapshot, daily: [] as unknown[] };
+  const conflict = {
+    date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: false,
+    completeness: 'conflict', completenessReason: 'legacy_native_mismatch',
+    conflict: { cloudSourceRevision: 'legacy', nativeTokens: 90, nativeSourceRevision: 'local-codex-v1' },
+  };
+
+  it('accepts optional per-day completeness and keeps old documents unchanged', () => {
+    const partial = { date: '2026-09-06', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' };
+    const unverified = { date: '2026-09-07', tokens: 5, finalized: false, completeness: 'unverified', completenessReason: 'native_not_observed' };
+    expect(parseUsageHistorySnapshot({ ...base, daily: [conflict, partial, unverified] }).daily).toEqual([conflict, partial, unverified]);
+    expect(parseUsageHistorySnapshot(snapshot)).toEqual(snapshot);
+  });
+
+  it('rejects inconsistent or unknown completeness markers', () => {
+    const reject = (row: Record<string, unknown>) => expect(() => parseUsageHistorySnapshot({ ...base, daily: [row] })).toThrow();
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completeness: 'complete', completenessReason: 'source_incomplete' });
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completeness: 'partial' });
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completenessReason: 'source_incomplete' });
+    reject({ date: '2026-09-06', tokens: 1, finalized: true, completeness: 'partial', completenessReason: 'source_incomplete' });
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completeness: 'partial', completenessReason: 'because' });
+    reject({ date: conflict.date, tokens: 100, finalized: false, completeness: 'conflict', completenessReason: 'legacy_native_mismatch' });
+    reject({ ...conflict, conflict: { ...conflict.conflict, nativeTokens: -1 } });
+    reject({ ...conflict, conflict: { ...conflict.conflict, prompt: 'x' } });
+    reject({ ...conflict, conflict: { ...conflict.conflict, cloudSourceRevision: 'free text with spaces' } });
+    reject({ ...conflict, conflict: { ...conflict.conflict, cloudSourceRevision: '' } });
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete', conflict: conflict.conflict });
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completeness: 'partial', completenessReason: 'legacy_native_mismatch' });
+    reject({ date: '2026-09-06', tokens: 1, finalized: true, completeness: 'unverified', completenessReason: 'source_changed' });
+    reject({ date: '2026-09-06', tokens: 1, finalized: false, completeness: 'unverified', completenessReason: 'native_not_observed', carriedFrom: 'a'.repeat(32) });
+    reject({ date: '2026-09-06', tokens: 1, finalized: true, completeness: 'unverified', completenessReason: 'source_changed', carriedFrom: 'not-a-hash' });
+  });
+
+  it('keeps rows carried across a source change, still settled, but never counts them', () => {
+    const carried = { date: '2026-09-08', tokens: 1_000, estimatedCostUsd: 9, finalized: true,
+      completeness: 'unverified', completenessReason: 'source_changed', carriedFrom: 'a'.repeat(32) };
+    const parsed = parseUsageHistorySnapshot({ ...snapshot, daily: [...daily.filter((item) => item.date !== '2026-09-08'), carried] });
+    expect(parsed.daily.find((item) => item.date === '2026-09-08')).toEqual(carried);
+    const summary = summarizeHistory(parsed, '7d', new Date('2026-09-10T12:00:00+08:00'));
+    expect(summary.tokens).toBe(4900 - 800);
+    expect(summary.daysWithData).toBe(6);
+  });
+});

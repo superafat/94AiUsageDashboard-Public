@@ -696,3 +696,42 @@ test('exportPublicRelease removes partial output when copying throws', () => {
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('exportPublicRelease rejects selected tracked symlink before any copy', () => {
+  const repo = setupSyntheticRepo();
+  const target = makeTempExportTarget('export-symlink-');
+  let copied = 0;
+  try {
+    fs.writeFileSync(path.join(repo.tmpDir, 'local-private.txt'), 'synthetic private canary');
+    fs.symlinkSync('../local-private.txt', path.join(repo.tmpDir, 'docs/overview.txt'));
+    execFileSync('git', ['add', 'docs/overview.txt'], { cwd: repo.tmpDir });
+    execFileSync('git', ['commit', '-m', 'synthetic tracked symlink'], { cwd: repo.tmpDir });
+    assert.throws(() => exportPublicRelease({
+      cwd: repo.tmpDir, outDir: target.outDir,
+      copyFileSync: (src, dest) => { copied += 1; fs.copyFileSync(src, dest); },
+    }), /symlink|non-regular/i);
+    assert.equal(copied, 0);
+    assert.equal(fs.existsSync(target.outDir), false);
+  } finally {
+    repo.cleanup();
+    target.cleanup();
+  }
+});
+
+test('exportPublicRelease keeps excluded internal symlink out of the export', () => {
+  const repo = setupSyntheticRepo();
+  const target = makeTempExportTarget('export-excluded-symlink-');
+  try {
+    fs.writeFileSync(path.join(repo.tmpDir, 'local-private.txt'), 'synthetic private canary');
+    fs.symlinkSync('../../local-private.txt', path.join(repo.tmpDir, 'docs/reviews/link.txt'));
+    execFileSync('git', ['add', 'docs/reviews/link.txt'], { cwd: repo.tmpDir });
+    execFileSync('git', ['commit', '-m', 'synthetic excluded symlink'], { cwd: repo.tmpDir });
+    const result = exportPublicRelease({ cwd: repo.tmpDir, outDir: target.outDir });
+    assert.equal(result.success, true);
+    assert.equal(fs.existsSync(path.join(target.outDir, 'docs/reviews/link.txt')), false);
+    assert.equal(fs.existsSync(path.join(target.outDir, 'local-private.txt')), false);
+  } finally {
+    repo.cleanup();
+    target.cleanup();
+  }
+});

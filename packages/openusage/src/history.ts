@@ -7,6 +7,7 @@ import {
   providerFamilyOf,
   type DailyUsageAggregate,
   type HistorySourceScope,
+  type IncompleteDateRange,
   type UsagePeriodAggregate,
 } from '@94ai/core';
 
@@ -36,6 +37,8 @@ export interface ProviderHistoryInput {
   coveredDeviceIds?: string[];
   periods: { today?: UsagePeriodAggregate; yesterday?: UsagePeriodAggregate; last30Days?: UsagePeriodAggregate };
   daily: DailyUsageAggregate[];
+  /** Date ranges the collector could not fully read; never uploaded, only used to reconcile stored days. */
+  incompleteRanges?: IncompleteDateRange[];
 }
 
 type Fetcher = (input: string | URL, init?: RequestInit) => Promise<Response>;
@@ -312,7 +315,7 @@ export async function readLegacyUsageHistory(fetcher: Fetcher = fetch, now = new
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3_000);
   try {
-    const response = await fetcher(HISTORY_URL, { method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal });
+    const response = await fetcher(HISTORY_URL, { method: 'GET', redirect: 'manual', headers: { accept: 'application/json' }, signal: controller.signal });
     if (!response.ok) throw new Error(`OpenUsage history request failed with HTTP ${response.status}`);
     const text = await response.text();
     if (text.length > MAX_RESPONSE_BYTES) throw new Error('OpenUsage history response too large');

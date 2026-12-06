@@ -4,7 +4,7 @@ const BUILD_REVISION = 'development';
 const CACHE = `94ai-usage-dashboard-${BUILD_REVISION}`;
 function isStaticShell(url) {
   return url.origin === self.location.origin && !url.search && !url.username && !url.password && (
-    ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'].includes(url.pathname)
+    ['/', '/index.html', '/manifest.webmanifest', '/icon.svg', '/pwa-recovery.js'].includes(url.pathname)
     || /^\/assets\/[^/]+\.(?:js|css|png|svg|woff2?)$/.test(url.pathname)
   );
 }

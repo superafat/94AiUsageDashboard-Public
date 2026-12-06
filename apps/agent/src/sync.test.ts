@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import type { UsageSnapshot } from '@94ai/core';
+import { describe, expect, it, vi } from 'vitest';
 import { resolveCanonicalHistorySnapshots, type UsageHistorySnapshot } from '@94ai/core';
-import { formatSafeError, formatSyncStatus, hasUnresolvedResetJournalsForDevice, runSyncWithDependencies, serializeSafeSnapshot } from './sync';
+import { formatSafeError, formatSyncStatus, hasUnresolvedResetJournalsForDevice, isNativeHistoryAuthorized, nativeHistoryScope, runSyncWithDependencies, serializeSafeSnapshot } from './sync';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -499,6 +500,31 @@ describe('agent privacy boundary', () => {
     expect(writtenHistory).toEqual(['claude']);
   });
 
+  it.each([
+    ['enabled by default', [], ['codex', 'claude', 'antigravity'], ['antigravity']],
+    ['turned off', [{ schemaVersion: 1, userId: 'alice', family: 'antigravity', enabled: false, updatedAt: '2026-09-10T10:00:00Z' }], ['codex', 'claude'], []],
+  ] as const)('asks native history for Antigravity only when its preference is on (%s)', async (_label, preferences, expectedFamilies, expectedWrites) => {
+    const requested: unknown[] = [];
+    const writtenHistory: string[] = [];
+    await runSyncWithDependencies({
+      now: () => new Date('2026-09-05T10:00:05.000Z'),
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchPreferences: async () => [...preferences],
+      fetchLimits: async () => ({ schema: 'openusage.native.v1', providers: {}, errors: [] }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async (_signal, _deviceId, _version, _userId, enabled) => {
+        requested.push(enabled);
+        return { providers: [{ providerId: 'antigravity', sourceScope: 'device-local', sourceId: 'antigravity:local-usage:device-1',
+          sourceRevision: 'local-antigravity-v1', periods: {}, daily: [{ date: '2026-09-04', tokens: 5, finalized: true }] }], incomplete: false };
+      },
+      readHistory: async () => undefined,
+      writeHistory: async (_auth, item) => { writtenHistory.push(item.providerId); },
+    });
+    expect(requested).toEqual([expectedFamilies]);
+    expect(writtenHistory).toEqual(expectedWrites);
+  });
+
   it('keeps default-three behavior when preference collection is empty and added providers are disabled', async () => {
     const writtenSnapshots: string[] = [];
 
@@ -834,5 +860,333 @@ describe('real sync path collector identity propagation', () => {
     expect(withDuplicate).toHaveLength(2);
     const totalTokensWithDup = withDuplicate.reduce((sum, s) => sum + s.daily.reduce((dSum, d) => dSum + d.tokens, 0), 0);
     expect(totalTokensWithDup).toBe(300);
+  });
+});
+
+
+describe('OpenUsage recovery sync', () => {
+  const base = {
+    now: () => new Date('2026-09-05T10:00:05.000Z'),
+    getDeviceId: async () => 'device-1',
+    getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+  };
+  const row = {
+    fetchedAt: '2026-09-05T10:00:00.000Z',
+    expiresAt: '2026-09-05T10:10:00.000Z',
+    resources: { session: { kind: 'consumption', unit: 'percent', remaining: 51 } },
+  };
+
+  it('keeps the real observation time and leaves existing documents alone for stale and future rows', async () => {
+    const writes: UsageSnapshot[] = [];
+    const result = await runSyncWithDependencies({
+      ...base,
+      fetchLimits: async () => ({
+        schema: 'openusage.limits.v2',
+        providers: {
+          'codex@11ab22cd': row,
+          'codex@11ab22ce': { ...row, stale: true },
+          'claude@11ab22cf': { ...row, fetchedAt: '2026-09-05T10:01:00.000Z' },
+        },
+      }),
+      writeSnapshot: async (_auth, snapshot) => { writes.push(snapshot); },
+    });
+    expect(result).toMatchObject({ providerCount: 1, partialFailure: true, limitsErrorCode: 'limits_partial' });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ fetchedAt: row.fetchedAt, syncedAt: base.now().toISOString() });
+  });
+
+  it('does not upload unknown quota schemas and still processes independent history', async () => {
+    const history = vi.fn(async () => []);
+    const writeSnapshot = vi.fn();
+    const writeHealth = vi.fn();
+    const result = await runSyncWithDependencies({
+      ...base,
+      fetchLimits: async () => ({ schema: 'openusage.limits.v999', providers: { codex: row } }),
+      writeSnapshot,
+      writeHealth,
+      fetchHistory: history,
+      readHistory: async () => undefined,
+      writeHistory: async () => undefined,
+    });
+    expect(result).toMatchObject({ providerCount: 0, limitsErrorCode: 'cli_invalid_output' });
+    expect(writeSnapshot).not.toHaveBeenCalled();
+    expect(history).toHaveBeenCalledOnce();
+    expect(writeHealth.mock.calls[0]?.[1]).toMatchObject({ sync: 'error', engine: 'error', providerReadyCount: 0 });
+  });
+});
+
+
+describe('coordinated Companion recovery', () => {
+  it('does not re-upload an unchanged quota or publish partial history', async () => {
+    const now = new Date('2026-09-06T10:00:05.000Z');
+    const attempt = { id: 'local-attempt', attemptedAt: now.getTime(), errorCode: 'history_source_unavailable' as const };
+    const claim = vi.fn()
+      .mockResolvedValueOnce({ due: true, attempt })
+      .mockResolvedValueOnce({ due: false, attempt });
+    const finish = vi.fn();
+    const readHistory = vi.fn();
+    const writeHistory = vi.fn();
+    const fetchHistory = vi.fn(async () => ({
+      incomplete: true,
+      providers: [{ providerId: 'codex', sourceRevision: 'local-codex-v1-partial', periods: {}, daily: [] }],
+    }));
+    const deps = {
+      now: () => now,
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v2', providers: {
+        'codex@a1b2c3d4': {
+          fetchedAt: '2026-09-06T10:00:00.000Z', expiresAt: '2026-09-06T10:10:00.000Z', stale: false,
+          resources: { session: { kind: 'consumption', unit: 'percent', remaining: 51 } },
+        },
+      } }),
+      writeSnapshot: async () => 'unchanged' as const,
+      fetchHistory, readHistory, writeHistory,
+      historySchedule: () => ({ claim, finish }),
+    };
+    const first = await runSyncWithDependencies(deps);
+    const second = await runSyncWithDependencies(deps);
+    expect(first).toMatchObject({ providerCount: 1, writtenProviderCount: 0, historyProviderCount: 0, historyErrorCode: 'history_source_unavailable' });
+    expect(second).toMatchObject({ providerCount: 1, writtenProviderCount: 0, historyErrorCode: 'history_source_unavailable' });
+    expect(fetchHistory).toHaveBeenCalledOnce();
+    expect(readHistory).not.toHaveBeenCalled();
+    expect(writeHistory).not.toHaveBeenCalled();
+    expect(finish).toHaveBeenCalledExactlyOnceWith(attempt, 'history_source_unavailable');
+  });
+
+  it('writes complete native days while keeping an unverifiable migrated cloud day untouched and labelled', async () => {
+    const writeHistory = vi.fn();
+    const previous: UsageHistorySnapshot = {
+      schemaVersion: 1, userId: 'alice', deviceId: 'device-1', providerId: 'codex',
+      syncedAt: '2026-09-05T09:00:00.000Z', currency: 'USD', sourceScope: 'device-local',
+      periods: {}, daily: [{ date: '2026-09-05', tokens: 100, finalized: false }],
+    };
+    const result = await runSyncWithDependencies({
+      now: () => new Date('2026-09-06T16:00:00.000Z'),
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v2', providers: {} }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async () => ({
+        incomplete: false,
+        providers: [{
+          providerId: 'codex', sourceId: 'codex:local:device-1', sourceScope: 'device-local', sourceRevision: 'local-codex-v1',
+          periods: {}, daily: [{ date: '2026-09-06', tokens: 200, finalized: true }],
+        }],
+      }),
+      getLineage: async () => ({ verified: false }),
+      readHistory: async () => previous,
+      writeHistory,
+    });
+    expect(result).toMatchObject({ historyProviderCount: 1 });
+    expect(previous.daily).toEqual([{ date: '2026-09-05', tokens: 100, finalized: false }]);
+    expect(writeHistory).toHaveBeenCalledOnce();
+    expect(writeHistory.mock.calls[0]?.[1].daily).toEqual([
+      { date: '2026-09-05', tokens: 100, finalized: false, completeness: 'unverified', completenessReason: 'native_not_observed' },
+      { date: '2026-09-06', tokens: 200, finalized: true },
+    ]);
+  });
+
+  it('does not let one provider\'s partial days block its complete days or another provider', async () => {
+    const writes: UsageHistorySnapshot[] = [];
+    const result = await runSyncWithDependencies({
+      now: () => new Date('2026-09-08T16:00:00.000Z'),
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v2', providers: {} }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async () => ({
+        incomplete: true,
+        providers: [{
+          providerId: 'codex', sourceId: 'codex:local-usage:device-1', sourceScope: 'device-local', sourceRevision: 'local-codex-v1',
+          periods: {}, daily: [
+            { date: '2026-09-06', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+            { date: '2026-09-07', tokens: 70, finalized: true },
+          ],
+        }, {
+          providerId: 'claude', sourceId: 'claude:local-usage:device-1', sourceScope: 'device-local', sourceRevision: 'local-claude-v1',
+          periods: {}, daily: [{ date: '2026-09-07', tokens: 5, estimatedCostUsd: 0.1, finalized: true }],
+        }],
+      }),
+      getLineage: async () => ({ verified: false }),
+      readHistory: async () => undefined,
+      writeHistory: async (_auth, snapshot) => { writes.push(snapshot); },
+    });
+    expect(result).toMatchObject({ historyProviderCount: 2, historyErrorCode: 'history_source_unavailable' });
+    expect(writes.map((item) => [item.providerId, item.sourceRevision])).toEqual([['codex', 'local-codex-v1'], ['claude', 'local-claude-v1']]);
+    expect(writes[0]?.daily).toEqual([
+      { date: '2026-09-06', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+      { date: '2026-09-07', tokens: 70, finalized: true },
+    ]);
+  });
+
+  const nativeHistoryRun = (readHistory: (providerId: string) => Promise<UsageHistorySnapshot | undefined>, writes: UsageHistorySnapshot[]) => runSyncWithDependencies({
+    now: () => new Date('2026-11-30T10:00:00.000Z'),
+    getDeviceId: async () => 'device-1',
+    getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+    fetchLimits: async () => ({ schema: 'openusage.limits.v2', providers: {} }),
+    writeSnapshot: async () => undefined,
+    fetchHistory: async () => ({
+      incomplete: false,
+      providers: (['codex', 'claude'] as const).map((providerId) => ({
+        providerId, sourceId: `${providerId}:local-usage:device-1`, sourceScope: 'device-local' as const, sourceRevision: `local-${providerId}-v1`,
+        periods: {}, daily: [{ date: '2026-11-29', tokens: 70, finalized: true }],
+      })),
+    }),
+    getLineage: async () => ({ verified: false }),
+    readHistory: async (_auth, providerId) => readHistory(providerId),
+    writeHistory: async (_auth, snapshot) => { writes.push(snapshot); },
+  });
+
+  it('starts native history for both providers over "Across your Macs" cloud documents instead of failing every hour', async () => {
+    const writes: UsageHistorySnapshot[] = [];
+    const combined = (providerId: string): UsageHistorySnapshot => ({
+      schemaVersion: 1, userId: 'alice', deviceId: 'device-1', providerId, syncedAt: '2026-10-28T09:00:05.000Z', currency: 'USD',
+      sourceScope: 'combined', sourceId: `${providerId}:combined`, sourceRevision: '2026-10-28T09:00:00.000Z',
+      periods: {}, daily: [{ date: '2026-10-28', tokens: 1_000, finalized: false }],
+    });
+    const result = await nativeHistoryRun(async (providerId) => combined(providerId), writes);
+    expect(result).toMatchObject({ historyProviderCount: 2 });
+    expect(result.historyErrorCode).toBeUndefined();
+    expect(writes.map((item) => [item.providerId, item.sourceScope])).toEqual([['codex', 'device-local'], ['claude', 'device-local']]);
+    expect(writes[0]?.daily).toEqual([
+      expect.objectContaining({ date: '2026-10-28', tokens: 1_000, completeness: 'unverified', completenessReason: 'source_changed' }),
+      { date: '2026-11-29', tokens: 70, finalized: true },
+    ]);
+  });
+
+  it('keeps syncing the other provider when one provider\'s history fails', async () => {
+    const writes: UsageHistorySnapshot[] = [];
+    const result = await nativeHistoryRun(async (providerId) => {
+      if (providerId === 'codex') throw new Error('read failed');
+      return undefined;
+    }, writes);
+    expect(result).toMatchObject({ historyProviderCount: 1, historyErrorCode: 'history_write_failed' });
+    expect(writes.map((item) => item.providerId)).toEqual(['claude']);
+  });
+
+  it('downgrades a previously settled day that falls inside a range the collector could not read', async () => {
+    const writes: UsageHistorySnapshot[] = [];
+    const previous: UsageHistorySnapshot = {
+      schemaVersion: 1, userId: 'alice', deviceId: 'device-1', providerId: 'codex',
+      syncedAt: '2026-09-07T09:00:00.000Z', currency: 'USD', sourceScope: 'device-local',
+      sourceId: 'codex:local-usage:device-1', sourceRevision: 'local-codex-v1',
+      periods: {}, daily: [{ date: '2026-09-06', tokens: 50, finalized: true }],
+    };
+    await runSyncWithDependencies({
+      now: () => new Date('2026-09-08T16:00:00.000Z'),
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({ schema: 'openusage.limits.v2', providers: {} }),
+      writeSnapshot: async () => undefined,
+      fetchHistory: async () => ({
+        incomplete: true,
+        providers: [{
+          providerId: 'codex', sourceId: 'codex:local-usage:device-1', sourceScope: 'device-local', sourceRevision: 'local-codex-v1',
+          periods: {}, daily: [{ date: '2026-09-07', tokens: 70, finalized: true }],
+          incompleteRanges: [{ from: '2026-09-06', to: '2026-09-06', reason: 'source_incomplete' }],
+        }],
+      }),
+      getLineage: async () => ({ verified: false }),
+      readHistory: async () => previous,
+      writeHistory: async (_auth, snapshot) => { writes.push(snapshot); },
+    });
+    expect(writes[0]?.daily).toEqual([
+      { date: '2026-09-06', tokens: 50, finalized: false, completeness: 'unverified', completenessReason: 'source_incomplete' },
+      { date: '2026-09-07', tokens: 70, finalized: true },
+    ]);
+  });
+
+  it('requires explicit authorization tied to the Firebase project, UID and device before reading native history', () => {
+    const scope = nativeHistoryScope('demo', 'alice', 'device-1');
+    const env = { AI_USAGE_NATIVE_HISTORY_SCOPE: scope };
+    expect(isNativeHistoryAuthorized(scope, {})).toBe(false);
+    expect(isNativeHistoryAuthorized(scope, env)).toBe(true);
+    expect(isNativeHistoryAuthorized(nativeHistoryScope('other', 'alice', 'device-1'), env)).toBe(false);
+    expect(isNativeHistoryAuthorized(nativeHistoryScope('demo', 'bob', 'device-1'), env)).toBe(false);
+    expect(isNativeHistoryAuthorized(nativeHistoryScope('demo', 'alice', 'device-2'), env)).toBe(false);
+  });
+
+  it('filters out OpenUsage Antigravity quota while keeping official statusLine quota and healthy providers', async () => {
+    const writtenSnapshots: Array<{ providerId: string; sourceVersion: string | undefined }> = [];
+    const result = await runSyncWithDependencies({
+      now: () => new Date('2026-12-02T10:00:05.000Z'),
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchPreferences: async () => [],
+      fetchLimits: async () => ({
+        schema: 'openusage.limits.v2',
+        providers: {
+          'codex@aaaaaaaaaaaaaaaa': {
+            fetchedAt: '2026-12-02T10:00:00.000Z',
+            expiresAt: '2026-12-02T10:05:00.000Z',
+            stale: false,
+            resources: { session: { kind: 'consumption', unit: 'percent', remaining: 88 } },
+          },
+          'antigravity@bbbbbbbbbbbbbbbb': {
+            fetchedAt: '2026-12-02T10:00:00.000Z',
+            expiresAt: '2026-12-02T10:05:00.000Z',
+            stale: false,
+            resources: { geminiSession: { kind: 'consumption', unit: 'percent', remaining: 99 } },
+          },
+        },
+        errors: [],
+      }),
+      fetchAgyStatusLine: async (_auth, devId, syncedAt) => ({
+        schemaVersion: 1,
+        userId: 'alice',
+        deviceId: devId,
+        providerId: 'antigravity',
+        plan: 'pro',
+        fetchedAt: '2026-12-02T09:59:30.000Z',
+        syncedAt,
+        expiresAt: '2026-12-02T10:14:30.000Z',
+        stale: false,
+        sourceVersion: 'agy.statusline.v1',
+        resources: { geminiSession: { kind: 'consumption', unit: 'percent', remaining: 75, used: 25, limit: 100 } },
+      }),
+      writeSnapshot: async (_auth, item) => {
+        writtenSnapshots.push({ providerId: item.providerId, sourceVersion: item.sourceVersion });
+      },
+    });
+
+    expect(result.limitsErrorCode).toBeUndefined();
+    expect(result.providerCount).toBe(2);
+    expect(writtenSnapshots).toHaveLength(2);
+    expect(writtenSnapshots[0]?.providerId).toMatch(/^codex\.ou2\.[a-f0-9]{32}$/);
+    expect(writtenSnapshots[0]?.sourceVersion).toBe('openusage.limits.v2');
+    expect(writtenSnapshots[1]).toEqual({ providerId: 'antigravity', sourceVersion: 'agy.statusline.v1' });
+  });
+
+  it('drops OpenUsage Antigravity without statusLine and keeps healthy providers', async () => {
+    const writtenSnapshots: string[] = [];
+    const result = await runSyncWithDependencies({
+      now: () => new Date('2026-12-02T10:00:05.000Z'),
+      getDeviceId: async () => 'device-1',
+      getAuthContext: async () => ({ uid: 'alice', idToken: 'token', close: async () => undefined }),
+      fetchLimits: async () => ({
+        schema: 'openusage.limits.v1',
+        providers: {
+          codex: {
+            fetchedAt: '2026-12-02T10:00:00.000Z',
+            expiresAt: '2026-12-02T10:05:00.000Z',
+            stale: false,
+            resources: { session: { kind: 'consumption', unit: 'percent', remaining: 50 } },
+          },
+          antigravity: {
+            fetchedAt: '2026-12-02T10:00:00.000Z',
+            expiresAt: '2026-12-02T10:05:00.000Z',
+            stale: false,
+            resources: { geminiSession: { kind: 'consumption', unit: 'percent', remaining: 95 } },
+          },
+        },
+        errors: [],
+      }),
+      fetchAgyStatusLine: async () => undefined,
+      writeSnapshot: async (_auth, item) => { writtenSnapshots.push(item.providerId); },
+    });
+
+    expect(result.providerCount).toBe(1);
+    expect(writtenSnapshots).toEqual(['codex']);
   });
 });

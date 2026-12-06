@@ -11,6 +11,7 @@ import {sendPushNotification,type PushDeliveryResult} from './push-transport';
 export interface PushNotificationSyncOptions {
  rootDir?:string;backendId:string;userId:string;deviceId:string;projectId:string;idToken:string;now?:()=>Date;signal?:AbortSignal;
  snapshots:UsageSnapshot[];preferences?:ProviderPreference[];
+ firestoreFetch?:typeof fetch;
  writeProducer?:(producer:PushProducerRecord)=>Promise<void>;fetchSubscriptions?:()=>Promise<PushSubscriptionRecord[]>;
  sendPush?:(sub:PushSubscriptionRecord,payload:string)=>Promise<PushDeliveryResult>;
  revokeSubscription?:(browserId:string)=>Promise<void>;
@@ -31,7 +32,8 @@ export async function runPushNotificationSync(o:PushNotificationSyncOptions):Pro
   const base=o.rootDir??path.join(os.homedir(),'.config','94ai-usage-dashboard');
   const keys=await getOrCreateLocalPushKeys({rootDir:base,backendId:o.backendId,userId:o.userId,deviceId:o.deviceId});
   if(keys.status!=='ready'||!keys.keys)return result('keys_failed','push_keys_unavailable');
-  const write=o.writeProducer??(p=>writePushProducerRest(o.projectId,o.idToken,p,fetch,signal,o.userId));
+  const firestoreFetch=o.firestoreFetch??fetch;
+  const write=o.writeProducer??(p=>writePushProducerRest(o.projectId,o.idToken,p,firestoreFetch,signal,o.userId));
   await write({schemaVersion:1,userId:o.userId,deviceId:o.deviceId,publicKey:keys.keys.publicKey,updatedAt:now.toISOString()});signal.throwIfAborted();
   const journalDir=path.join(base,'push-keys',pushScopeHash(o),'journal');
   try{fs.mkdirSync(journalDir,{mode:0o700});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e;}
@@ -47,7 +49,7 @@ export async function runPushNotificationSync(o:PushNotificationSyncOptions):Pro
     if(evaluated.state)await journal.saveStateAndEvents(evaluated.state,evaluated.events);
    }
   }
-  const received=await(o.fetchSubscriptions??(()=>readPushSubscriptionsRest(o.projectId,o.idToken,o.userId,fetch,signal)))();signal.throwIfAborted();
+  const received=await(o.fetchSubscriptions??(()=>readPushSubscriptionsRest(o.projectId,o.idToken,o.userId,firestoreFetch,signal)))();signal.throwIfAborted();
   if(!Array.isArray(received)||received.length>20)throw Error('subscription_bound');
   const subscriptions:PushSubscriptionRecord[]=[],seen=new Set<string>();
   for(const value of received){const sub=parsePushSubscriptionRecord(value);if(sub.userId!==o.userId||seen.has(sub.browserId))throw Error('subscription_scope');seen.add(sub.browserId);if(sub.targetDeviceId===o.deviceId&&sub.applicationServerKey===keys.keys.publicKey&&Date.parse(sub.expiresAt)>time&&Date.parse(sub.createdAt)<=time)subscriptions.push(sub);}
@@ -74,7 +76,7 @@ export async function runPushNotificationSync(o:PushNotificationSyncOptions):Pro
    if(state==='accepted')eventsAccepted++;else failed=true;
    if(response.status==='not_registered'){
     if(o.revokeSubscription)await o.revokeSubscription(sub.browserId);
-    else await deletePushSubscriptionRest(o.projectId,o.idToken,o.userId,sub.browserId,fetch,signal,sub.enrollmentEpoch);
+    else await deletePushSubscriptionRest(o.projectId,o.idToken,o.userId,sub.browserId,firestoreFetch,signal,sub.enrollmentEpoch);
    }
    return state!=='pending'&&covered;
   };

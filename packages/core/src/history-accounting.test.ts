@@ -39,6 +39,37 @@ describe('resolveCanonicalHistorySnapshots', () => {
     expect(resolveCanonicalHistorySnapshots([h], { now })).toEqual([h]);
   });
 
+  it('does not combine native logs across devices without known replacement lineage', () => {
+    const a = makeHistory('a', shared(), { sourceScope: 'device-local', sourceRevision: 'local-codex-v1' });
+    const b = makeHistory('b', shared(), { sourceScope: 'device-local', sourceRevision: 'local-codex-v1' });
+    // Every date is reported by both devices, so every date is excluded from both (no double counting).
+    const unresolved = resolveCanonicalHistorySnapshots([a, b], { now });
+    const sharedDates = shared().map((d) => d.date);
+    expect(unresolved).toEqual([
+      expect.objectContaining({ deviceId: 'a', conflictReason: 'ambiguous_overlap', ambiguousOverlapDates: sharedDates, daily: [], periods: {} }),
+      expect.objectContaining({ deviceId: 'b', conflictReason: 'ambiguous_overlap', ambiguousOverlapDates: sharedDates, daily: [], periods: {} }),
+    ]);
+    expect(unresolved.every((r) => !r.hasConflict && !r.uncertainCoverage)).toBe(true);
+    expect(unresolved.reduce((sum, r) => sum + summarizeHistory(r, '7d', now).tokens, 0)).toBe(0);
+    const successor = { ...b, replacedDeviceId: 'a' };
+    expect(resolveCanonicalHistorySnapshots([a, successor], { now })).toEqual([
+      expect.objectContaining({ deviceId: 'b', daily: shared() }),
+    ]);
+  });
+
+  it('resolves native Antigravity history per date like the other native readers', () => {
+    const agy = (deviceId: string, daily: DailyUsageAggregate[]) => makeHistory(deviceId, daily,
+      { providerId: 'antigravity', sourceScope: 'device-local', sourceRevision: 'local-antigravity-v1' });
+    const resolved = resolveCanonicalHistorySnapshots([
+      agy('a', [day('2026-09-20', 100), day('2026-09-21', 5)]),
+      agy('b', [day('2026-09-21', 5), day('2026-09-22', 7)]),
+    ], { now });
+    expect(resolved.map((item) => [item.deviceId, item.daily.map((row) => row.date), item.ambiguousOverlapDates])).toEqual([
+      ['a', ['2026-09-20'], ['2026-09-21']],
+      ['b', ['2026-09-22'], ['2026-09-21']],
+    ]);
+  });
+
   it('keeps distinct provider and account-scoped IDs separate', () => {
     const a = makeHistory('a', shared(), { providerId: 'codex@personal' });
     const b = makeHistory('b', shared(), { providerId: 'codex@work' });
@@ -308,13 +339,13 @@ describe('resolveCanonicalHistorySnapshots', () => {
     expect(totalTokens).toBe(830 + 100);
   });
 
-  it('combined + unknown overlap surfaces uncertainty without silently dropping or double counting', () => {
+  it('combined + unknown overlap excludes the shared date from both and counts the rest without double counting', () => {
     const combined = makeHistory('mac-a', shared(), {
       providerId: 'claude',
       sourceScope: 'combined',
       coveredDeviceIds: ['mac-a', 'mac-b'],
     });
-    const legacyUnknown = makeHistory('mac-unknown', [day('2026-09-23', 100, 1, false)], {
+    const legacyUnknown = makeHistory('mac-unknown', [day('2026-09-22', 999, 9.99), day('2026-09-23', 100, 1, false)], {
       providerId: 'claude',
       sourceScope: 'unknown',
     });
@@ -322,21 +353,22 @@ describe('resolveCanonicalHistorySnapshots', () => {
     const result = resolveCanonicalHistorySnapshots([combined, legacyUnknown], { now });
     expect(result).toHaveLength(2);
     for (const snap of result) {
-      expect(snap.hasConflict).toBe(true);
-      expect(snap.uncertainCoverage).toBe(true);
+      expect(snap.hasConflict).toBeUndefined();
+      expect(snap.uncertainCoverage).toBeUndefined();
       expect(snap.conflictReason).toBe('ambiguous_overlap');
-      const summary = summarizeHistory(snap, '7d', now);
-      expect(summary.tokens).toBe(0);
-      expect(summary.costComplete).toBe(false);
+      expect(snap.ambiguousOverlapDates).toEqual(['2026-09-22']);
+      expect(snap.daily.some((d) => d.date === '2026-09-22')).toBe(false);
     }
+    // 09-20 (100) + 09-21 (110) from combined, 09-23 (100) from unknown; 09-22 counted from neither.
+    expect(result.reduce((sum, r) => sum + summarizeHistory(r, '7d', now).tokens, 0)).toBe(310);
   });
 
-  it('combined without declared coverage encountering other locals surfaces uncertainty', () => {
+  it('combined without declared coverage encountering other locals counts unique dates and excludes shared ones', () => {
     const combined = makeHistory('mac-a', shared(), {
       providerId: 'claude',
       sourceScope: 'combined',
     });
-    const localB = makeHistory('mac-b', [day('2026-09-23', 100, 1, false)], {
+    const localB = makeHistory('mac-b', [day('2026-09-22', 120, 1.2), day('2026-09-23', 100, 1, false)], {
       providerId: 'claude',
       sourceScope: 'device-local',
     });
@@ -344,13 +376,28 @@ describe('resolveCanonicalHistorySnapshots', () => {
     const result = resolveCanonicalHistorySnapshots([combined, localB], { now });
     expect(result).toHaveLength(2);
     for (const snap of result) {
-      expect(snap.hasConflict).toBe(true);
-      expect(snap.uncertainCoverage).toBe(true);
+      expect(snap.hasConflict).toBeUndefined();
+      expect(snap.uncertainCoverage).toBeUndefined();
       expect(snap.conflictReason).toBe('ambiguous_overlap');
-      const summary = summarizeHistory(snap, '7d', now);
-      expect(summary.tokens).toBe(0);
-      expect(summary.costComplete).toBe(false);
+      expect(snap.ambiguousOverlapDates).toEqual(['2026-09-22']);
     }
+    expect(result.reduce((sum, r) => sum + summarizeHistory(r, '7d', now).tokens, 0)).toBe(100 + 110 + 100);
+  });
+
+  it('partial coverage (one combined declares coverage, another does not) resolves per date', () => {
+    const declared = makeHistory('mac-a', [day('2026-09-20', 100, 1), day('2026-09-21', 110, 1.1)], {
+      providerId: 'claude',
+      sourceScope: 'combined',
+      coveredDeviceIds: ['mac-a', 'mac-b'],
+    });
+    const coveredLocal = makeHistory('mac-b', [day('2026-09-21', 999, 9.99)], { providerId: 'claude', sourceScope: 'device-local' });
+    const undeclared = makeHistory('mac-c', [day('2026-09-21', 50, 0.5), day('2026-09-22', 70, 0.7)], { providerId: 'claude', sourceScope: 'combined' });
+
+    const result = resolveCanonicalHistorySnapshots([declared, coveredLocal, undeclared], { now });
+    // mac-b is inside the declared cohort and is dropped; 09-21 is shared by mac-a and mac-c and counted from neither.
+    expect(result.map((r) => r.deviceId)).toEqual(['mac-a', 'mac-c']);
+    expect(result.every((r) => r.ambiguousOverlapDates?.join() === '2026-09-21')).toBe(true);
+    expect(result.reduce((sum, r) => sum + summarizeHistory(r, '7d', now).tokens, 0)).toBe(100 + 70);
   });
 
   it('retains multiple distinct non-overlapping combined cohorts additively', () => {
@@ -399,8 +446,8 @@ describe('resolveCanonicalHistorySnapshots', () => {
     expect(totalTokens).toBe(300);
   });
 
-  it('surfaces ambiguous_overlap when distinct combined cohorts overlap in coveredDeviceIds', () => {
-    const cohort1 = makeHistory('mac-1', [day('2026-09-23', 100, 1, false)], {
+  it('surfaces ambiguous_overlap dates when distinct combined cohorts overlap in coveredDeviceIds', () => {
+    const cohort1 = makeHistory('mac-1', [day('2026-09-22', 40, 0.4), day('2026-09-23', 100, 1, false)], {
       providerId: 'codex',
       sourceScope: 'combined',
       coveredDeviceIds: ['mac-1', 'mac-2'],
@@ -414,10 +461,13 @@ describe('resolveCanonicalHistorySnapshots', () => {
     const result = resolveCanonicalHistorySnapshots([cohort1, cohort2], { now });
     expect(result).toHaveLength(2);
     for (const snap of result) {
-      expect(snap.hasConflict).toBe(true);
-      expect(snap.uncertainCoverage).toBe(true);
+      expect(snap.hasConflict).toBeUndefined();
+      expect(snap.uncertainCoverage).toBeUndefined();
       expect(snap.conflictReason).toBe('ambiguous_overlap');
+      expect(snap.ambiguousOverlapDates).toEqual(['2026-09-23']);
     }
+    // 09-23 is reported by both cohorts and counted from neither; 09-22 only by cohort1.
+    expect(result.reduce((sum, r) => sum + summarizeHistory(r, '7d', now).tokens, 0)).toBe(40);
   });
 
   it('account-wide migration + older legacy coverage backfills older non-overlapping finalized daily entries without double-counting', () => {
@@ -573,5 +623,126 @@ describe('resolveCanonicalHistorySnapshots', () => {
       const resultBackward = resolveCanonicalHistorySnapshots([snapB, snapA], { now });
       expect(resultForward).toEqual(resultBackward);
     });
+  });
+});
+
+describe('date-level resolution of unproven multi-device overlap', () => {
+  const later = new Date('2026-10-30T02:00:00.000Z');
+  const range = (from: string, to: string, tokens: number): DailyUsageAggregate[] => {
+    const rows: DailyUsageAggregate[] = [];
+    for (let ms = Date.parse(`${from}T12:00:00.000Z`); ms <= Date.parse(`${to}T12:00:00.000Z`); ms += 86_400_000) {
+      rows.push(day(new Date(ms).toISOString().slice(0, 10), tokens, tokens / 100));
+    }
+    return rows;
+  };
+  const dates = (from: string, to: string) => range(from, to, 1).map((d) => d.date);
+  const total = (items: UsageHistorySnapshot[]) => items.reduce((sum, item) => sum + summarizeHistory(item, '180d', later).tokens, 0);
+  // Device A: September docs with no scope or lineage.
+  const deviceA = makeHistory('mac-a', range('2026-09-10', '2026-09-14', 7), { syncedAt: '2026-09-14T10:00:00.000Z' });
+  // Device B: device-local with verified lineage folding A.
+  const deviceB = makeHistory('mac-b', range('2026-09-12', '2026-10-10', 10), {
+    sourceScope: 'device-local',
+    lineage: { replacedDeviceId: 'mac-a' },
+    syncedAt: '2026-10-10T10:00:00.000Z',
+    periods: { last30Days: { tokens: 290, estimatedCostUsd: 2.9 } },
+  });
+  const overlap = dates('2026-10-05', '2026-10-10');
+
+  function expectDateLevel(result: UsageHistorySnapshot[]) {
+    expect(result.map((r) => r.deviceId)).toEqual(['mac-b', 'mac-c']);
+    const [b, c] = result as [UsageHistorySnapshot, UsageHistorySnapshot];
+    for (const item of result) {
+      expect(item.hasConflict).toBeUndefined();
+      expect(item.uncertainCoverage).toBeUndefined();
+      expect(item.conflictReason).toBe('ambiguous_overlap');
+      expect(item.ambiguousOverlapDates).toEqual(overlap);
+      expect(item.periods).toEqual({});
+      expect(item.daily.some((d) => overlap.includes(d.date))).toBe(false);
+    }
+    // B keeps its unique dates plus the September dates folded from A through verified lineage.
+    expect(b.daily.map((d) => d.date)).toEqual(dates('2026-09-10', '2026-10-04'));
+    expect(c.daily.map((d) => d.date)).toEqual(dates('2026-10-11', '2026-10-28'));
+    // Folded A (09-10, 09-11 at 7) + B unique (09-12..10-04 = 23 days at 10) + C unique (10-11..10-28 = 18 days at 20).
+    // Overlapping 10-05..10-10 is counted from neither device.
+    expect(total(result)).toBe(2 * 7 + 23 * 10 + 18 * 20);
+  }
+
+  it('B (device-local, lineage to A) + C (combined, no coverage) counts dates reported by one device and excludes shared dates', () => {
+    const deviceC = makeHistory('mac-c', range('2026-10-05', '2026-10-28', 20), {
+      sourceScope: 'combined',
+      syncedAt: '2026-10-28T10:00:00.000Z',
+      periods: { last30Days: { tokens: 480, estimatedCostUsd: 4.8 } },
+    });
+    expectDateLevel(resolveCanonicalHistorySnapshots([deviceA, deviceB, deviceC], { now: later }));
+  });
+
+  it('B (device-local, lineage to A) + C (native local-codex-v1) counts dates reported by one device and excludes shared dates', () => {
+    const deviceC = makeHistory('mac-c', range('2026-10-05', '2026-10-28', 20), {
+      sourceScope: 'device-local',
+      sourceId: 'codex:local',
+      sourceRevision: 'local-codex-v1',
+      syncedAt: '2026-10-28T10:00:00.000Z',
+    });
+    expectDateLevel(resolveCanonicalHistorySnapshots([deviceA, deviceB, deviceC], { now: later }));
+  });
+
+  it('a combined doc whose range starts after the device-local doc ended counts both in full', () => {
+    const deviceC = makeHistory('mac-c', range('2026-10-15', '2026-10-28', 20), {
+      sourceScope: 'combined',
+      syncedAt: '2026-10-28T10:00:00.000Z',
+      periods: { last30Days: { tokens: 280, estimatedCostUsd: 2.8 } },
+    });
+    const result = resolveCanonicalHistorySnapshots([deviceA, deviceB, deviceC], { now: later });
+    expect(result).toHaveLength(2);
+    for (const item of result) {
+      expect(item.ambiguousOverlapDates).toBeUndefined();
+      expect(item.conflictReason).toBeUndefined();
+      expect(item.hasConflict).toBeUndefined();
+    }
+    expect(result.find((r) => r.deviceId === 'mac-c')!.periods).toEqual(deviceC.periods);
+    expect(total(result)).toBe(2 * 7 + 29 * 10 + 14 * 20);
+  });
+
+  it('zero-token rows never make a date ambiguous; a date with real usage on two devices is dropped everywhere', () => {
+    const b = makeHistory('mac-b', [day('2026-10-20', 0, 0), day('2026-10-21', 50, 0.5), day('2026-10-22', 0, 0)], { sourceScope: 'device-local' });
+    const c = makeHistory('mac-c', [day('2026-10-20', 40, 0.4), day('2026-10-21', 60, 0.6), day('2026-10-22', 0, 0)], {
+      sourceScope: 'device-local',
+      sourceRevision: 'local-codex-v1',
+    });
+    const result = resolveCanonicalHistorySnapshots([b, c], { now: later });
+    const byId = Object.fromEntries(result.map((r) => [r.deviceId, r]));
+    expect(byId['mac-b']!.daily.map((d) => d.date)).toEqual(['2026-10-20', '2026-10-22']);
+    expect(byId['mac-c']!.daily.map((d) => d.date)).toEqual(['2026-10-20', '2026-10-22']);
+    expect(byId['mac-b']!.ambiguousOverlapDates).toEqual(['2026-10-21']);
+    expect(byId['mac-c']!.ambiguousOverlapDates).toEqual(['2026-10-21']);
+    expect(total(result)).toBe(40);
+  });
+
+  it('kept days keep their partial, unverified and conflict markers', () => {
+    const partial: DailyUsageAggregate = { date: '2026-10-25', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' };
+    const conflicted: DailyUsageAggregate = {
+      date: '2026-10-24', tokens: 12, finalized: true, completeness: 'conflict', completenessReason: 'cloud_native_mismatch',
+      conflict: { nativeTokens: 9, nativeSourceRevision: 'local-codex-v1' },
+    };
+    const b = makeHistory('mac-b', [day('2026-10-20', 10, 0.1), conflicted, partial], { sourceScope: 'device-local' });
+    const c = makeHistory('mac-c', [day('2026-10-20', 20, 0.2), day('2026-10-26', 5, 0.05)], { sourceScope: 'combined' });
+    const result = resolveCanonicalHistorySnapshots([b, c], { now: later });
+    expect(result.find((r) => r.deviceId === 'mac-b')!.daily).toEqual([conflicted, partial]);
+    expect(total(result)).toBe(12 + 30 + 5);
+  });
+
+  it('deduplicates identical snapshots before date-level resolution, so a copy never conflicts with itself', () => {
+    const c = makeHistory('mac-c', range('2026-10-20', '2026-10-22', 20), { sourceScope: 'device-local', sourceId: 'codex:local', sourceRevision: 'local-codex-v1' });
+    const copy = { ...structuredClone(c), deviceId: 'mac-c-copy' };
+    const b = makeHistory('mac-b', range('2026-10-10', '2026-10-12', 10), { sourceScope: 'device-local' });
+    const result = resolveCanonicalHistorySnapshots([b, c, copy], { now: later });
+    expect(result).toHaveLength(2);
+    expect(result.every((r) => r.ambiguousOverlapDates === undefined)).toBe(true);
+    expect(total(result)).toBe(30 + 60);
+  });
+
+  it('the resolution-only ambiguousOverlapDates field is rejected by the history parser', () => {
+    const doc = { ...makeHistory('mac-b', range('2026-10-10', '2026-10-12', 10)), ambiguousOverlapDates: ['2026-10-10'] };
+    expect(() => parseUsageHistorySnapshot(doc)).toThrow(/unknown history field: ambiguousOverlapDates/);
   });
 });

@@ -39,3 +39,22 @@ describe('CliOpenUsageEngine', () => {
     expect(new OpenUsageCliError('cli_failed').message).toBe('cli_failed');
   });
 });
+
+describe('OpenUsage v2 CLI compatibility', () => {
+  it('accepts a valid exit-4 empty cache and never requests a force refresh', async () => {
+    const calls: string[][] = [];
+    const engine = new CliOpenUsageEngine(async (_command, args) => {
+      calls.push(args);
+      return { exitCode: 4, stdout: '{"schema":"openusage.limits.v2","providers":{}}', stderr: '' };
+    });
+    await expect(engine.readLimits({ force: true })).resolves.toMatchObject({ providers: {} });
+    expect(calls).toEqual([[]]);
+  });
+
+  it('rejects an unknown schema with a bounded diagnostic', async () => {
+    const engine = new CliOpenUsageEngine(async () => ({
+      exitCode: 0, stdout: '{"schema":"openusage.limits.v999","providers":{}}', stderr: '',
+    }));
+    await expect(engine.readLimits()).rejects.toMatchObject({ code: 'cli_unsupported_schema' });
+  });
+});

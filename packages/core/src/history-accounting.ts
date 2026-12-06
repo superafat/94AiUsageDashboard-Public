@@ -1,5 +1,6 @@
 import {
   HISTORY_HORIZON_DAYS,
+  isCarriedDay,
   isWithinCalendarWindow,
   toLocalDateKey,
   type DailyUsageAggregate,
@@ -223,6 +224,75 @@ function foldReplacementHistory(
   };
 }
 
+const NATIVE_LOCAL_REVISION = /^local-(?:codex|claude|antigravity)-v1(?:-partial)?$/;
+
+function newestFirst(a: UsageHistorySnapshot, b: UsageHistorySnapshot): number {
+  const bySync = syncMillis(b) - syncMillis(a);
+  if (bySync !== 0) return bySync;
+  return b.daily.length - a.daily.length;
+}
+
+/** A row only claims its date when it carries usage; a zero row adds nothing and cannot double count. */
+function claimsDate(day: DailyUsageAggregate): boolean {
+  return day.tokens > 0 || (day.estimatedCostUsd ?? 0) > 0;
+}
+
+/**
+ * Snapshots from distinct devices whose relationship is unproven (no verified lineage or coverage).
+ * Proven relationships are applied first: members of the same declared combined cohort collapse to the
+ * newest one, and device-local snapshots inside a declared cohort are dropped. Then a date reported with
+ * usage by two or more of the remaining devices is excluded from every one of them; every other date is
+ * counted from the single device that reported it. A snapshot that lost dates keeps its own markers on
+ * kept days, drops its precomputed periods (they may include excluded dates) and lists the lost dates.
+ */
+function resolveUnprovenOverlap(items: UsageHistorySnapshot[]): UsageHistorySnapshot[] {
+  const cohortPrimaries = new Map<string, UsageHistorySnapshot>();
+  const candidates: UsageHistorySnapshot[] = [];
+  for (const item of items) {
+    if (item.sourceScope === 'combined' && item.coveredDeviceIds && item.coveredDeviceIds.length > 0) {
+      const key = JSON.stringify([...item.coveredDeviceIds].sort());
+      const existing = cohortPrimaries.get(key);
+      if (!existing || newestFirst(item, existing) < 0) cohortPrimaries.set(key, item);
+    } else {
+      candidates.push(item);
+    }
+  }
+  const covered = new Set<string>();
+  for (const cohort of cohortPrimaries.values()) {
+    for (const id of cohort.coveredDeviceIds ?? []) covered.add(id);
+  }
+  const remaining = [
+    ...cohortPrimaries.values(),
+    ...candidates.filter((item) => item.sourceScope === 'combined' || !covered.has(item.deviceId)),
+  ];
+
+  const claimants = new Map<string, Set<string>>();
+  for (const item of remaining) {
+    // Flagged snapshots are never counted, so they cannot cause another device's date to be dropped.
+    if (item.hasConflict || item.uncertainCoverage) continue;
+    for (const day of item.daily) {
+      if (!claimsDate(day)) continue;
+      const devices = claimants.get(day.date) ?? new Set<string>();
+      devices.add(item.deviceId);
+      claimants.set(day.date, devices);
+    }
+  }
+  const ambiguous = new Set([...claimants].filter(([, devices]) => devices.size > 1).map(([date]) => date));
+
+  return remaining.map((item) => {
+    if (item.hasConflict || item.uncertainCoverage) return item;
+    const lost = item.daily.filter((day) => ambiguous.has(day.date)).map((day) => day.date).sort();
+    if (lost.length === 0) return item;
+    return {
+      ...item,
+      daily: item.daily.filter((day) => !ambiguous.has(day.date)),
+      periods: {},
+      conflictReason: 'ambiguous_overlap',
+      ambiguousOverlapDates: lost,
+    };
+  });
+}
+
 /**
  * Resolves history accounting at the domain boundary:
  * 1. Partitions strictly by userId and exact providerId (tenant and account isolation).
@@ -237,8 +307,12 @@ export function resolveCanonicalHistorySnapshots(
   snapshots: UsageHistorySnapshot[],
   options: { now?: Date } = {},
 ): UsageHistorySnapshot[] {
+  // Step 0: rows carried across a legacy source change belong to another source; never count them.
+  const countable = snapshots.map((snapshot) => snapshot.daily.some(isCarriedDay)
+    ? { ...snapshot, daily: snapshot.daily.filter((day) => !isCarriedDay(day)) }
+    : snapshot);
   // Step 1: Idempotency deduplication
-  const uniqueSnapshots = deduplicateSnapshots(snapshots);
+  const uniqueSnapshots = deduplicateSnapshots(countable);
 
   // Step 2: Domain boundary partition by (userId, providerId)
   const partitions = new Map<string, UsageHistorySnapshot[]>();
@@ -297,6 +371,15 @@ export function resolveCanonicalHistorySnapshots(
     }
     const distinctDevices = [...byDevice.values()];
 
+    // Native readers observe files copied onto this Mac, without establishing their original device.
+    // Unless replacement lineage already resolved the relationship, per-device rows can overlap:
+    // resolve per date instead of letting one unproven source blank the whole partition.
+    if (distinctDevices.length > 1 && distinctDevices.some((item) =>
+      NATIVE_LOCAL_REVISION.test(item.sourceRevision ?? ''))) {
+      result.push(...resolveUnprovenOverlap(distinctDevices));
+      continue;
+    }
+
     // Step 5: Handle source scopes
     // 5a. If any snapshot is 'combined' (Across-your-Macs):
     const combinedSnapshots = distinctDevices.filter((item) => item.sourceScope === 'combined');
@@ -322,33 +405,15 @@ export function resolveCanonicalHistorySnapshots(
           continue;
         } else {
           // Encountering other local or unknown snapshots without knowing what combined covers:
-          // Surface uncertainty rather than guess or double count
-          for (const item of distinctDevices) {
-            result.push({
-              ...item,
-              hasConflict: true,
-              uncertainCoverage: true,
-              conflictReason: 'ambiguous_overlap',
-              daily: [],
-              periods: {},
-            });
-          }
+          // count dates only one device reported; dates reported by several are excluded everywhere.
+          result.push(...resolveUnprovenOverlap(distinctDevices));
           continue;
         }
       }
 
-      // If some have coverage and some don't: ambiguous
+      // If some have coverage and some don't: resolve the unproven part per date.
       if (!allHaveCoverage) {
-        for (const item of distinctDevices) {
-          result.push({
-            ...item,
-            hasConflict: true,
-            uncertainCoverage: true,
-            conflictReason: 'ambiguous_overlap',
-            daily: [],
-            periods: {},
-          });
-        }
+        result.push(...resolveUnprovenOverlap(distinctDevices));
         continue;
       }
 
@@ -389,16 +454,7 @@ export function resolveCanonicalHistorySnapshots(
       const hasUnknown = nonCombinedSnapshots.some((item) => item.sourceScope === 'unknown' || !item.sourceScope);
 
       if (cohortsOverlap || hasUnknown) {
-        for (const item of distinctDevices) {
-          result.push({
-            ...item,
-            hasConflict: true,
-            uncertainCoverage: true,
-            conflictReason: 'ambiguous_overlap',
-            daily: [],
-            periods: {},
-          });
-        }
+        result.push(...resolveUnprovenOverlap(distinctDevices));
         continue;
       }
 

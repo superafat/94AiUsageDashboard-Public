@@ -22,7 +22,7 @@ test('README makes production boundaries explicit', () => {
 
 test('README is product-first, avoids private-version noise, and showcases real browser screenshots', () => {
   assert.doesNotMatch(readme, /目前私人|v1\.5.*Public-ready|完整私人開發歷史/i);
-  assert.match(readme, /v0\.1\.3/i);
+  assert.match(readme, /v0\.1\.5/i);
   assert.match(readme, /App-first/i);
   for (const image of [
     'dashboard-desktop.png',
@@ -98,7 +98,7 @@ test('README includes push onboarding subsection linking to docs/notifications.m
   assert.doesNotMatch(readme, /Google Play.*已發布|App Store.*已發布/);
 });
 
-test('docs enforce R2 transport vs R3 consume gate, device interlock, and development release state', () => {
+test('docs enforce R2 transport vs R3 consume gate and device interlock', () => {
   const agentsPath = new URL('../AGENTS.md', import.meta.url);
   const agents = fs.readFileSync(agentsPath, 'utf8');
   assert.match(agents, /AI_USAGE_RESET_COMMANDS_ENABLED/);

@@ -32,6 +32,38 @@ function history(): UsageHistorySnapshot {
 }
 
 describe('DashboardScreen', () => {
+  it('folds stopped legacy sources into a collapsed section once a live account-scoped source exists', () => {
+    const now = new Date('2026-09-06T09:01:00.000Z');
+    const live = { ...codex, providerId: 'codex.ou2.' + 'a'.repeat(32), sourceVersion: 'openusage.limits.v2' };
+    const oldA = { ...codex, deviceId: 'device-old-1', fetchedAt: '2026-08-01T09:00:00.000Z', syncedAt: '2026-08-01T09:00:05.000Z', expiresAt: '2026-08-01T09:05:00.000Z' };
+    const oldB = { ...codex, deviceId: 'device-old-2', plan: 'Pro 200', fetchedAt: '2026-08-02T09:00:00.000Z', syncedAt: '2026-08-02T09:00:05.000Z', expiresAt: '2026-08-02T09:05:00.000Z' };
+    const freshLegacyOtherMac = { ...codex, deviceId: 'device-other' };
+    const onlyLegacyClaude = { ...codex, providerId: 'claude', deviceId: 'device-old-1', fetchedAt: '2026-08-01T09:00:00.000Z', syncedAt: '2026-08-01T09:00:05.000Z', expiresAt: '2026-08-01T09:05:00.000Z', resources: { session: { kind: 'consumption' as const, unit: 'percent', remaining: 40 } } };
+    render(<DashboardScreen userName="Alice" items={[oldA, live, oldB, freshLegacyOtherMac, onlyLegacyClaude]} historyItems={[]} now={now} offline={false} onNavigate={vi.fn()} isFamilyEnabled={() => true} />);
+    const retired = screen.getByRole('group', { name: '已停止更新的舊版來源' });
+    expect(within(retired).getByText('已停止更新的舊版來源（2）')).toBeInTheDocument();
+    expect(retired).not.toHaveAttribute('open');
+    // Live account, a still-updating legacy Mac and a family with no replacement stay in the main grid.
+    const grid = document.querySelector('.provider-summary-grid')!;
+    expect(within(grid as HTMLElement).getByRole('region', { name: 'Codex · 帳號 1 額度' })).toBeInTheDocument();
+    expect(within(grid as HTMLElement).getAllByRole('region').length).toBe(3);
+  });
+
+  it('shows distinct private account labels and preserves the selected account and device', () => {
+    const navigate = vi.fn<(location: AppLocation) => void>();
+    const first = { ...codex, providerId: 'codex.ou2.' + 'a'.repeat(32), sourceVersion: 'openusage.limits.v2' };
+    const second = { ...codex, providerId: 'codex.ou2.' + 'b'.repeat(32), deviceId: 'device-2', sourceVersion: 'openusage.limits.v2' };
+    render(<DashboardScreen userName="Alice" items={[second, codex, first]} historyItems={[]} now={new Date('2026-09-06T09:01:00.000Z')} offline={false} onNavigate={navigate} />);
+    expect(screen.getByRole('region', { name: 'Codex · 帳號 1 額度' })).toHaveTextContent('51%');
+    expect(screen.getByRole('region', { name: 'Codex · 帳號 2 額度' })).toHaveTextContent('51%');
+    expect(screen.getByRole('region', { name: 'Codex · 舊版來源 額度' })).toHaveTextContent('51%');
+    fireEvent.click(screen.getByRole('button', { name: '查看 Codex · 帳號 2 詳情' }));
+    expect(navigate).toHaveBeenCalledWith({ route: 'provider', providerId: second.providerId, deviceId: second.deviceId });
+    expect(screen.queryByText('3 張可用')).not.toBeInTheDocument();
+    expect(screen.getByText('依帳號查看')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '近 7 天 AI 使用' })).toHaveTextContent('尚無歷史資料');
+  });
+
   it('renders the approved product hierarchy instead of the old endless provider list', () => {
     render(<DashboardScreen userName="陳大利" items={[codex, antigravity]} historyItems={[history()]} now={new Date('2026-09-06T09:01:00.000Z')} offline={false} onNavigate={() => undefined} />);
     expect(screen.getByRole('heading', { name: '蜂神榜 Ai 額度儀表板' })).toBeInTheDocument();

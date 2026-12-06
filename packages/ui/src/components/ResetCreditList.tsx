@@ -4,20 +4,26 @@ import { StatusPill } from './StatusPill';
 export function ResetCreditList({
   resource,
   now = new Date(),
+  stale = false,
 }: {
   resource: UsageResource | undefined;
   now?: Date;
+  stale?: boolean;
 }) {
+  if (resource?.kind !== 'balance') return <p className="empty-inline">尚無重置券資料</p>;
   const resolved = resolveResetCredits(resource, now);
   if (resolved.total <= 0) {
-    return <p className="empty-inline">目前沒有可用的手動重置額度</p>;
+    return <p className="empty-inline">{stale ? '上次觀測沒有可用的手動重置額度' : '目前沒有可用的手動重置額度'}</p>;
   }
   return (
     <div className="reset-list" aria-label="手動重置額度，僅供查看">
       {resolved.items.map((item) => (
         <div className="reset-row" key={`${item.index}-${item.expiry ?? 'unknown'}`}>
           <strong>#{String(item.index + 1).padStart(3, '0')}</strong>
-          <StatusPill label={item.statusLabel} tone={item.statusTone} />
+          <StatusPill
+            label={stale && item.status === 'available' ? '上次觀測為可用' : item.statusLabel}
+            tone={stale && item.status === 'available' ? 'neutral' : item.statusTone}
+          />
           <span>{item.expiryLabel}</span>
         </div>
       ))}

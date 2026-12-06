@@ -10,7 +10,12 @@
   <meta name="theme-color" content="#b8762e" />
 </head>
   <body>
+    <section id="app-startup" aria-label="儀表板載入狀態">
+      <p id="app-startup-message" role="status">正在載入儀表板…</p>
+      <button id="app-startup-retry" type="button" hidden>重新載入最新版本</button>
+    </section>
     <div id="root"></div>
+    <script src="/pwa-recovery.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

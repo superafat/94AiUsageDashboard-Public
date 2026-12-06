@@ -10,7 +10,7 @@ import { useUsage, type UsageState } from './hooks/useUsage';
 import { useUsageHistory, type UsageHistoryState } from './hooks/useUsageHistory';
 import { useProviderPreferences, type ProviderPreferencesState } from './hooks/useProviderPreferences';
 import { AppShell } from './components/AppShell';
-import { providerFamily, providerSort } from './provider-display';
+import { accountLabel, activeSources, providerFamily, providerSort } from './provider-display';
 import { screenForRoute } from './navigation';
 import { DashboardScreen } from './screens/DashboardScreen';
 import { GettingStartedScreen } from './screens/GettingStartedScreen';
@@ -20,9 +20,12 @@ import { ResetCreditsScreen } from './screens/ResetCreditsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { UsageStatsScreen } from './screens/UsageStatsScreen';
 import { UpdatesScreen } from './screens/UpdatesScreen';
-import { WelcomeScreen } from './screens/WelcomeScreen';
+import { WelcomeScreen, type PublicLocale } from './screens/WelcomeScreen';
 
 export { REMOTE_SYNC_STALE_AFTER_MS, SOURCE_STALE_AFTER_MS, isSnapshotStale };
+
+// History collection is hourly; allow a grace interval for the next agent run.
+const HISTORY_SYNC_STALE_AFTER_MS = 75 * 60_000;
 
 export function visibleUsageItems(items: UsageSnapshot[], now: number): UsageSnapshot[] {
   return items.filter((item) => {
@@ -74,10 +77,12 @@ function AuthenticatedRoutes({ user, usage, history, preferences, location, serv
     userName={user.displayName ?? '帳號'} items={items} historyItems={historyItems} now={new Date(now)} offline={offline}
     loading={usage.status === 'loading' || (preferences.status === 'loading' && !preferences.hasObserved)}
     readError={usage.status === 'error' ? usage.message : (preferences.status === 'error' && !preferences.hasObserved ? '無法讀取偏好設定' : undefined)}
-    hasStale={items.some((item) => isSnapshotStale(item, now))} onNavigate={navigate}
+    hasStale={activeSources(items, new Date(now)).some((item) => isSnapshotStale(item, now))}
+    macSyncStale={items.length > 0 && items.every((item) => Date.parse(item.syncedAt) + REMOTE_SYNC_STALE_AFTER_MS <= now)}
+    historyUnavailable={history.status === 'error'} onNavigate={navigate}
     isFamilyEnabled={preferences.isFamilyEnabled}
   />, true);
-  if (location.route === 'usage') return shell(<UsageStatsScreen items={historyItems} usageItems={items} now={new Date(now)} />);
+  if (location.route === 'usage') return shell(<UsageStatsScreen items={historyItems} usageItems={items} now={new Date(now)} historyUnavailable={history.status === 'error'} />);
   if (location.route === 'resets') return shell(<ResetCreditsScreen items={items} now={new Date(now)} userId={user.uid} resetCommands={services.resetCommands} />);
   if (location.route === 'provider') {
     const snapshot = items.find((item) =>
@@ -90,15 +95,17 @@ function AuthenticatedRoutes({ user, usage, history, preferences, location, serv
     const historyItem = historyItems.find((item) =>
       item.providerId === snapshot.providerId && item.deviceId === snapshot.deviceId
     );
-    const historyError = history.status === 'error' ? history.message : undefined;
+    const historyError = history.status === 'error' ? '請確認網路連線後再試一次。' : undefined;
     const historySyncedAt = historyItem ? Date.parse(historyItem.syncedAt) : NaN;
     const historyStale = historyItem
-      ? !Number.isFinite(historySyncedAt) || historySyncedAt > now || historySyncedAt + REMOTE_SYNC_STALE_AFTER_MS <= now
+      ? !Number.isFinite(historySyncedAt) || historySyncedAt > now || historySyncedAt + HISTORY_SYNC_STALE_AFTER_MS <= now
       : false;
 
     return shell(
       <ProviderDetailScreen
         snapshot={snapshot}
+        label={accountLabel(snapshot, items)}
+        historyMissing={history.status === 'ready' && !historyItem}
         historyError={historyError}
         historyStale={historyStale}
         now={new Date(now)}
@@ -131,6 +138,7 @@ function AuthenticatedRoutes({ user, usage, history, preferences, location, serv
 }
 
 export function AppRoot({ services }: { services: AppClientServices }) {
+  const [locale, setLocale] = useState<PublicLocale>('zh-TW');
   const [user, setUser] = useState<AppUser | null | undefined>(undefined);
   const [location, setLocation] = useState(() => services.navigation.current());
   useEffect(() => services.auth.observe(setUser), [services]);
@@ -144,8 +152,8 @@ export function AppRoot({ services }: { services: AppClientServices }) {
   if (user === null) {
     if (location.route === 'getting-started') return <main className="public-screen"><GettingStartedScreen signedIn={false} onSignIn={() => services.auth.signIn()} onNavigate={navigate} /></main>;
     if (location.route === 'help') return <main className="public-screen"><HelpScreen onNavigate={navigate} /></main>;
-    if (location.route === 'updates') return <main className="public-screen"><UpdatesScreen onNavigate={navigate} /></main>;
-    return <WelcomeScreen onNavigate={navigate} />;
+    if (location.route === 'updates') return <main className="public-screen"><UpdatesScreen onNavigate={navigate} locale={locale} signedOut /></main>;
+    return <WelcomeScreen onNavigate={navigate} locale={locale} onLocaleChange={setLocale} />;
   }
   return <AuthenticatedRoutes user={user} usage={usage} history={history} preferences={preferences} location={location} services={services} />;
 }

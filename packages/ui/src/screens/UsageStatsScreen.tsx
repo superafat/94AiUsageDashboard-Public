@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { formatTokens, summarizeHistory, type UsageHistorySnapshot, type UsagePeriod, type UsageSnapshot } from '@94ai/core';
 import { PeriodSelector } from '../components/PeriodSelector';
 import { UsageTrendChart } from '../components/UsageTrendChart';
-import { historyForDisplay } from '../history-display';
+import { ambiguousOverlapDayCount, ambiguousOverlapNotice, hasUnsettledDays, historyForDisplay, isPartialHistory } from '../history-display';
 import { FAMILY_DISPLAY_NAMES, providerFamily } from '../provider-display';
 
 function providerLabel(providerId: string): string {
@@ -51,16 +51,21 @@ function combinedDaily(items: UsageHistorySnapshot[], period: UsagePeriod, now: 
   return [...totals.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, tokens]) => ({ date, tokens, finalized: date !== [...dates][0] }));
 }
 
-export function UsageStatsScreen({ items, usageItems = [], now }: { items: UsageHistorySnapshot[]; usageItems?: UsageSnapshot[]; now: Date }) {
+export function UsageStatsScreen({ items, usageItems = [], now, historyUnavailable }: { items: UsageHistorySnapshot[]; usageItems?: UsageSnapshot[]; now: Date; historyUnavailable?: boolean }) {
   const [period, setPeriod] = useState<UsagePeriod>('7d');
-  const canonicalItems = useMemo(() => historyForDisplay(items, usageItems, now.getTime()), [items, usageItems, now]);
+  const canonicalItems = useMemo(() => historyForDisplay(items.filter((item) => !isPartialHistory(item)), usageItems, now.getTime()), [items, usageItems, now]);
+  const partial = items.some(isPartialHistory);
+  // Raw documents: canonical resolution drops carried (source_changed) days, which must still be announced.
+  const unsettledDays = useMemo(() => items.filter((item) => !isPartialHistory(item)).some(hasUnsettledDays), [items]);
   const conflicts = useMemo(() => canonicalItems.filter((item) => item.hasConflict || item.uncertainCoverage), [canonicalItems]);
+  const overlapDays = useMemo(() => ambiguousOverlapDayCount(canonicalItems), [canonicalItems]);
   const rows = useMemo(() => canonicalItems.map((item) => ({ item, summary: summarizeHistory(item, period, now) })), [canonicalItems, period, now]);
   const relevant = rows.filter((row) => row.summary.daysWithData > 0 || row.summary.tokens > 0 || row.item.hasConflict || row.item.uncertainCoverage);
-  const tokens = relevant.reduce((sum, row) => sum + row.summary.tokens, 0);
+  const confirmed = relevant.filter(({ item }) => !item.hasConflict && !item.uncertainCoverage);
+  const tokens = confirmed.reduce((sum, row) => sum + row.summary.tokens, 0);
   const costComplete = relevant.length > 0 && relevant.every((row) => row.summary.costComplete);
-  const cost = costComplete ? relevant.reduce((sum, row) => sum + (row.summary.estimatedCostUsd ?? 0), 0) : undefined;
-  const main = [...relevant].filter((r) => !r.item.hasConflict && !r.item.uncertainCoverage).sort((a, b) => b.summary.tokens - a.summary.tokens)[0];
+  const cost = costComplete ? confirmed.reduce((sum, row) => sum + (row.summary.estimatedCostUsd ?? 0), 0) : undefined;
+  const main = [...confirmed].sort((a, b) => b.summary.tokens - a.summary.tokens)[0];
   const relevantItems = relevant.map((row) => row.item);
   const trend = combinedDaily(canonicalItems, period, now);
   const requestedDays = periodDayCount(period);
@@ -69,6 +74,10 @@ export function UsageStatsScreen({ items, usageItems = [], now }: { items: Usage
   return <section className="product-screen usage-stats-screen">
     <header className="screen-heading"><div><p className="screen-eyebrow">AI 使用歷史</p><h1>使用統計</h1><p>掌握 Token 用量與 API 等值估算費用。</p></div></header>
     <PeriodSelector value={period} onChange={setPeriod} />
+    {partial ? <div className="history-coverage-notice" role="status" aria-label="部分歷史資料仍在讀取"><span>部分歷史資料仍在讀取。統計顯示已完成收集的來源。</span></div> : null}
+    {unsettledDays ? <div className="history-coverage-notice" role="status" aria-label="部分日期資料未完成確認"><span>部分日期的資料不完整、未確認或兩個來源數字不一致，這些日期顯示目前已知的數字。</span></div> : null}
+    {overlapDays > 0 ? <div className="history-coverage-notice" role="status" aria-label="部分日期不計入統計"><span>{ambiguousOverlapNotice(overlapDays)}</span></div> : null}
+    {historyUnavailable ?<div className="home-alert" role="status"><strong>歷史 Token 統計暫時無法讀取</strong><span>若有上次收到的統計，會繼續顯示。</span></div> : null}
     {conflicts.length > 0 ? (
       <div className="history-conflict-notice" role="alert" aria-label="資料衝突警告">
         <strong>⚠️ 歷史資料異常警示</strong>
@@ -85,7 +94,7 @@ export function UsageStatsScreen({ items, usageItems = [], now }: { items: Usage
       </div>
     ) : null}
     <div className="stats-summary-grid">
-      <section className="metric-summary" aria-label="Token 使用量"><span>Token 使用量</span><strong>{formatTokens(tokens)}</strong><small>tokens</small></section>
+      <section className="metric-summary" aria-label="Token 使用量"><span>Token 使用量</span><strong>{confirmed.length ? formatTokens(tokens) : '資料未取得'}</strong>{confirmed.length ? <small>tokens</small> : null}</section>
       <section className="metric-summary metric-summary--cost" aria-label="估算 API 等值費用"><span>估算 API 等值費用</span><strong>{cost === undefined ? '費用資料累積中' : `US$${cost.toFixed(2)}`}</strong><small>依本機使用紀錄與模型價格估算</small></section>
       <section className="metric-summary" aria-label="主要使用來源"><span>主要使用來源</span><strong>{main ? historyLabel(main.item, relevantItems) : '尚無資料'}</strong><small>{main ? `${formatTokens(main.summary.tokens)} tokens` : '等待 Mac 同步'}</small></section>
     </div>

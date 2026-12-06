@@ -3,11 +3,58 @@ import { isValidCalendarDate } from './schema';
 export type UsagePeriod = '1d' | '7d' | '30d' | '90d' | '180d';
 export const HISTORY_HORIZON_DAYS = 180;
 
+/**
+ * Optional per-day completeness. Absent means the row is as complete as `finalized` says.
+ * - partial: the collector proved some, not all, of the day's usage (tokens are a lower bound).
+ * - unverified: an earlier synced value is kept as-is because no source can confirm or replace it.
+ * - conflict: two collectors disagree; the synced cloud value is kept and both observations are recorded.
+ */
+export type DailyCompleteness = 'partial' | 'unverified' | 'conflict';
+export const DAILY_COMPLETENESS_REASONS = [
+  'source_incomplete',
+  'source_coverage_unbounded',
+  'native_not_observed',
+  'native_not_final',
+  'legacy_native_mismatch',
+  'native_rescan_mismatch',
+  'cloud_native_mismatch',
+  'source_changed',
+] as const;
+export type DailyCompletenessReason = typeof DAILY_COMPLETENESS_REASONS[number];
+
+/** The competing native observation. The row's own tokens and cost remain the synced cloud value. */
+export interface DailyUsageConflict {
+  cloudSourceRevision?: string;
+  nativeTokens: number;
+  nativeEstimatedCostUsd?: number;
+  nativeSourceRevision: string;
+}
+
 export interface DailyUsageAggregate {
   date: string;
   tokens: number;
   estimatedCostUsd?: number;
   finalized: boolean;
+  completeness?: DailyCompleteness;
+  completenessReason?: DailyCompletenessReason;
+  conflict?: DailyUsageConflict;
+  /**
+   * Opaque key of the legacy source that reported this row before the document's source changed.
+   * Such a row is kept for evidence but not counted; it is restored if that source returns.
+   */
+  carriedFrom?: string;
+}
+
+/** Dates a collector could not fully read. `from` is absent when the earliest date is unprovable. */
+export interface IncompleteDateRange {
+  from?: string;
+  to: string;
+  reason: 'source_incomplete' | 'source_coverage_unbounded';
+}
+
+/** A row kept across a legacy source change belongs to a different source and is never counted. */
+export function isCarriedDay(day: DailyUsageAggregate): boolean {
+  return day.completenessReason === 'source_changed';
 }
 
 export interface UsagePeriodAggregate {
@@ -41,6 +88,13 @@ export interface UsageHistorySnapshot {
   hasConflict?: boolean;
   conflictReason?: string;
   uncertainCoverage?: boolean;
+  /**
+   * Resolution-only (set by resolveCanonicalHistorySnapshots, never stored or synced): sorted dates this
+   * snapshot reported that other devices with an unproven relationship also reported. Those dates are
+   * removed from this snapshot's daily rows and counted from no device. The parser and the Firestore
+   * rules reject the field, so it can never be written.
+   */
+  ambiguousOverlapDates?: string[];
 }
 
 export interface UsagePeriodSummary extends UsagePeriodAggregate {
@@ -75,17 +129,78 @@ function parsePeriod(value: unknown, label: string): UsagePeriodAggregate | unde
   for (const key of Object.keys(input)) if (!['tokens', 'estimatedCostUsd'].includes(key)) throw new Error(`unknown ${label} field: ${key}`);
   return { tokens: nonNegative(input.tokens, `${label}.tokens`), ...(input.estimatedCostUsd === undefined ? {} : { estimatedCostUsd: nonNegative(input.estimatedCostUsd, `${label}.estimatedCostUsd`) }) };
 }
+const DAILY_FIELDS = ['date', 'tokens', 'estimatedCostUsd', 'finalized', 'completeness', 'completenessReason', 'conflict', 'carriedFrom'];
+const CARRIED_KEY = /^[a-f0-9]{32}$/;
+const CONFLICT_FIELDS = ['cloudSourceRevision', 'nativeTokens', 'nativeEstimatedCostUsd', 'nativeSourceRevision'];
+// Revision labels are short machine identifiers (e.g. local-codex-v1 or an ISO timestamp), never free text.
+const REVISION_LABEL = /^[A-Za-z0-9._:+-]{1,200}$/;
+
+function revision(value: unknown, label: string): string {
+  const text = nonEmptyString(value, label);
+  if (!REVISION_LABEL.test(text)) throw new Error(`${label} invalid`);
+  return text;
+}
+
+function parseConflict(value: unknown, label: string): DailyUsageConflict {
+  const input = object(value, label);
+  for (const key of Object.keys(input)) if (!CONFLICT_FIELDS.includes(key)) throw new Error(`unknown ${label} field: ${key}`);
+  return {
+    ...(input.cloudSourceRevision === undefined ? {} : { cloudSourceRevision: revision(input.cloudSourceRevision, `${label}.cloudSourceRevision`) }),
+    nativeTokens: nonNegative(input.nativeTokens, `${label}.nativeTokens`),
+    ...(input.nativeEstimatedCostUsd === undefined ? {} : { nativeEstimatedCostUsd: nonNegative(input.nativeEstimatedCostUsd, `${label}.nativeEstimatedCostUsd`) }),
+    nativeSourceRevision: revision(input.nativeSourceRevision, `${label}.nativeSourceRevision`),
+  };
+}
+
 function parseDaily(value: unknown, index: number): DailyUsageAggregate {
   const input = object(value, `daily[${index}]`);
-  for (const key of Object.keys(input)) if (!['date', 'tokens', 'estimatedCostUsd', 'finalized'].includes(key)) throw new Error(`unknown daily field: ${key}`);
+  for (const key of Object.keys(input)) if (!DAILY_FIELDS.includes(key)) throw new Error(`unknown daily field: ${key}`);
   const date = nonEmptyString(input.date, `daily[${index}].date`);
   if (!DATE_KEY.test(date)) throw new Error(`daily[${index}].date must be YYYY-MM-DD`);
   if (typeof input.finalized !== 'boolean') throw new Error(`daily[${index}].finalized must be boolean`);
+  const { completeness, completenessReason } = input;
+  if (completeness !== undefined && !['partial', 'unverified', 'conflict'].includes(completeness as string)) {
+    throw new Error(`daily[${index}].completeness invalid`);
+  }
+  if (completenessReason !== undefined && !(DAILY_COMPLETENESS_REASONS as readonly unknown[]).includes(completenessReason)) {
+    throw new Error(`daily[${index}].completenessReason invalid`);
+  }
+  if ((completeness === undefined) !== (completenessReason === undefined)) {
+    throw new Error(`daily[${index}].completeness and completenessReason must be set together`);
+  }
+  if ((completeness === 'conflict') !== (input.conflict !== undefined)) {
+    throw new Error(`daily[${index}].conflict must accompany completeness conflict`);
+  }
+  const allowedReasons: Record<DailyCompleteness, readonly string[]> = {
+    partial: ['source_incomplete', 'source_coverage_unbounded'],
+    unverified: ['source_incomplete', 'source_coverage_unbounded', 'native_not_observed', 'native_not_final', 'source_changed'],
+    conflict: ['legacy_native_mismatch', 'native_rescan_mismatch', 'cloud_native_mismatch'],
+  };
+  if (completeness !== undefined && !allowedReasons[completeness as DailyCompleteness].includes(completenessReason as string)) {
+    throw new Error(`daily[${index}].completenessReason does not match completeness`);
+  }
+  const carried = completenessReason === 'source_changed';
+  if (carried && completeness !== 'unverified') throw new Error(`daily[${index}] source_changed must be unverified`);
+  if (carried !== (input.carriedFrom !== undefined)) throw new Error(`daily[${index}].carriedFrom must accompany source_changed`);
+  if (input.carriedFrom !== undefined && (typeof input.carriedFrom !== 'string' || !CARRIED_KEY.test(input.carriedFrom))) {
+    throw new Error(`daily[${index}].carriedFrom invalid`);
+  }
+  // A partial or unverified day can never be presented as settled, except a carried row, which keeps
+  // the settled flag its own source gave it and is excluded from totals instead.
+  if ((completeness === 'partial' || (completeness === 'unverified' && !carried)) && input.finalized) {
+    throw new Error(`daily[${index}] ${completeness as string} day cannot be finalized`);
+  }
   return {
     date,
     tokens: nonNegative(input.tokens, `daily[${index}].tokens`),
     ...(input.estimatedCostUsd === undefined ? {} : { estimatedCostUsd: nonNegative(input.estimatedCostUsd, `daily[${index}].estimatedCostUsd`) }),
     finalized: input.finalized,
+    ...(completeness === undefined ? {} : {
+      completeness: completeness as DailyCompleteness,
+      completenessReason: completenessReason as DailyCompletenessReason,
+    }),
+    ...(input.conflict === undefined ? {} : { conflict: parseConflict(input.conflict, `daily[${index}].conflict`) }),
+    ...(input.carriedFrom === undefined ? {} : { carriedFrom: input.carriedFrom as string }),
   };
 }
 
@@ -230,7 +345,8 @@ function recentDateKeys(now: Date, count: number): string[] {
   });
 }
 
-export function summarizeHistory(snapshot: UsageHistorySnapshot, period: UsagePeriod, now: Date): UsagePeriodSummary {
+export function summarizeHistory(input: UsageHistorySnapshot, period: UsagePeriod, now: Date): UsagePeriodSummary {
+  const snapshot = input.daily.some(isCarriedDay) ? { ...input, daily: input.daily.filter((day) => !isCarriedDay(day)) } : input;
   if (snapshot.hasConflict || snapshot.uncertainCoverage) {
     return {
       tokens: 0,

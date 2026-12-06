@@ -11,7 +11,7 @@ const updateModule = ts.transpileModule(fs.readFileSync(new URL('../../apps/web/
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
 const workerFor = revision => rawWorker.replace(/^const BUILD_REVISION = '[^']+';/m, `const BUILD_REVISION = '${revision}';`);
 
-test('real Chrome rejects SPA asset rewrites, evicts poison offline, and offers an explicit update', { timeout: 30000 }, async t => {
+test('real Chrome rejects SPA asset rewrites, evicts poison offline, and follows explicit update and rollback', { timeout: 30000 }, async t => {
   let revision = 'a', visits = 0;
   const server = http.createServer((req, res) => {
     res.setHeader('cache-control', 'no-store');
@@ -50,5 +50,12 @@ test('real Chrome rejects SPA asset rewrites, evicts poison offline, and offers 
   await page.waitForFunction(() => globalThis.window.loadedRevision === 'b');
   await page.waitForFunction(() => !globalThis.document.querySelector('#pwa-update-notice'));
   assert.ok(visits >= beforeUpdate + 1);
+  revision = 'a';
+  await page.evaluate(async () => { const r = await globalThis.navigator.serviceWorker.getRegistration(); await r.update(); });
+  await page.waitForSelector('#pwa-update-notice');
+  assert.equal(await page.evaluate(() => globalThis.window.loadedRevision), 'b');
+  await page.click('#pwa-update-notice button');
+  await page.waitForFunction(() => globalThis.window.loadedRevision === 'a');
+  await page.waitForFunction(() => !globalThis.document.querySelector('#pwa-update-notice'));
   await context.close();
 });

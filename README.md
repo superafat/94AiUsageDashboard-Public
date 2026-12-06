@@ -1,5 +1,7 @@
 # 94AiUsageDashboard
 
+[English](README.en.md) · [繁體中文](README.md)
+
 > **把 Codex、Antigravity、Claude Code 的額度、Token、估算費用與同步狀態，集中在一個乾淨的 AI Usage Dashboard。**
 
 **App-first · Mobile-friendly · Self-hosted-capable · Read-only by design**
@@ -13,7 +15,7 @@
 
 94AiUsageDashboard 讓你快速看懂目前 AI 工具的**剩餘額度、重置時間、近期 Token 使用量、估算 API 等值費用與同步健康狀態**。介面以手機與桌面都好讀為目標，重要資訊先顯示，不需要先理解底層資料結構。
 
-最新正式公開 Release：**v0.1.3**。目前 `main`／App 開發版本為 **v0.1.4**，尚未建立 v0.1.4 正式 Release。
+最新正式公開 Release：**v0.1.5**。
 
 ## 你可以看到什麼
 
@@ -43,7 +45,7 @@
 - 今日／近 7 天／近 30 天快速切換。
 - 顯示 Token 總量、主要使用來源與趨勢。
 - 費用只有在資料條件足夠時才計算；**估算費用不是實際帳單**。
-- 歷史資料最多保留 35 天的每日彙總。
+- 歷史資料最多保留 180 天的每日彙總，既有安裝從原先的 35 天逐日累積。
 
 ## Provider 詳細額度
 
@@ -58,10 +60,10 @@ Provider 詳細頁保留來源真正提供的資訊。缺少數值就省略或�
 | Provider | 目前可顯示內容 |
 | --- | --- |
 | **Codex** | Session、Weekly、Spark 類額度、重置時間、Reset Credits、歷史用量 |
-| **Antigravity** | Gemini / non-Gemini Session 與 Weekly 額度、歷史用量 |
+| **Antigravity** | 官方 statusLine 提供的額度。缺少授權來源時顯示無資料 |
 | **Claude Code** | Session、Weekly，以及來源有提供時的模型／Extra Usage 類資源 |
 
-實際欄位以 OpenUsage 能穩定取得的資料為準；來源沒有提供的數值，Dashboard 不會自行推測。
+實際欄位以支援來源可驗證的資料為準。Antigravity 只使用官方 statusLine 的受支援欄位，舊來源的 Antigravity 額度不匯入。缺少資料時顯示未知。
 
 ## 推播通知設定
 
@@ -245,6 +247,7 @@ node --import tsx apps/agent/src/cli.ts quota-export --user-id <id> < snapshots.
 - [Getting Started](docs/getting-started.md)
 - [Push Notifications](docs/notifications.md)
 - [AI-assisted Install](AI_INSTALL.md)
+- [免費 AI 安裝 Skill](skills/94ai-usage-dashboard-install/SKILL.md)
 - [macOS Install](docs/install-macos.md)
 - [Privacy Model](docs/privacy-model.md)
 - [Troubleshooting](docs/troubleshooting.md)

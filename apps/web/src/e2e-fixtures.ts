@@ -115,15 +115,26 @@ export function createE2EServices(fixture: string | null): AppClientServices {
     if (row) sessionStorage.setItem(pushKey, JSON.stringify(row)); else sessionStorage.removeItem(pushKey);
     for (const notify of pushListeners) notify(row ? [row] : []);
   };
+  const quotaItems = snapshots(fixture === 'stale');
+  if (fixture === 'p0-multi-account') {
+    const codex = quotaItems[0]!;
+    quotaItems.push(...['a', 'b'].map((key, index) => ({
+      ...codex,
+      providerId: `codex.ou2.${key.repeat(32)}`,
+      deviceId: `e2e-device-${index + 1}`,
+      sourceVersion: 'openusage.limits.v2',
+      resources: { session: { kind: 'consumption' as const, unit: 'percent', remaining: index + 17 } },
+    })));
+  }
   return {
     backendProfile: { mode: 'self-hosted', label: 'E2E Firebase' },
     auth: {
-      observe: (callback) => { queueMicrotask(() => callback({ uid: 'e2e-user', displayName: '測試帳號' })); return () => undefined; },
+      observe: (callback) => { queueMicrotask(() => callback(fixture === 'signed-out' ? null : { uid: 'e2e-user', displayName: '測試帳號' })); return () => undefined; },
       signIn: async () => undefined,
       signOut: async () => undefined,
     },
-    usage: { subscribe: (_uid, onValue) => { queueMicrotask(() => onValue(snapshots(fixture === 'stale'))); return () => undefined; } },
-    history: { subscribe: (_uid, onValue) => { queueMicrotask(() => onValue(histories(fixture === 'dense180'))); return () => undefined; } },
+    usage: { subscribe: (_uid, onValue) => { queueMicrotask(() => onValue(quotaItems)); return () => undefined; } },
+    history: { subscribe: (_uid, onValue) => { queueMicrotask(() => onValue(fixture === 'p0-multi-account' ? [] : histories(fixture === 'dense180'))); return () => undefined; } },
     preferences: {
       subscribe: (_uid, onValue) => {
         listeners.add(onValue);

@@ -44,6 +44,35 @@ function service(overrides: Partial<ResetCommandService> = {}): ResetCommandServ
   };
 }
 
+describe('read-only reset observations', () => {
+  it('distinguishes missing reset counts from an observed zero', () => {
+    render(<ResetCreditsScreen items={[{ ...usage, resources: {} }]} now={now} />);
+    expect(screen.getByText('尚無資料')).toBeInTheDocument();
+    expect(screen.getByText('尚無重置券資料')).toBeInTheDocument();
+    expect(screen.queryByText('0')).not.toBeInTheDocument();
+  });
+
+  it('shows stale and fresh accounts separately with no combined count', () => {
+    const stale = { ...usage, providerId: 'codex.ou2.' + 'a'.repeat(32), stale: true };
+    const fresh = { ...usage, providerId: 'codex.ou2.' + 'b'.repeat(32) };
+    render(<ResetCreditsScreen items={[stale, fresh]} now={now} />);
+    expect(screen.getByRole('heading', { name: 'Codex · 帳號 1' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Codex · 帳號 2' })).toBeInTheDocument();
+    expect(screen.getByText('依來源查看')).toBeInTheDocument();
+    expect(screen.getByText('上次觀測為可用')).toBeInTheDocument();
+    expect(screen.getByText('可用')).toBeInTheDocument();
+    expect(screen.queryByText('2')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '使用 1 張重置券' })).not.toBeInTheDocument();
+  });
+
+  it('does not label an old single-source count as current', () => {
+    render(<ResetCreditsScreen items={[{ ...usage, stale: true }]} now={now} />);
+    expect(screen.getByText('上次觀測')).toBeInTheDocument();
+    expect(screen.getByText('重置券資料較舊')).toBeInTheDocument();
+    expect(screen.queryByText('目前可用')).not.toBeInTheDocument();
+  });
+});
+
 describe('ResetCreditsScreen R2 command lane', () => {
   it('shows plain-language second confirmation and dispatches exactly once', async () => {
     const dispatch = vi.fn(async () => request);

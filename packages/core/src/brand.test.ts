@@ -21,45 +21,25 @@ describe("canonical product brand identity", () => {
     expect(PRODUCT_NAME_ZH).toMatch(/^蜂神榜 Ai 額度儀表板$/);
   });
 
-  it("defines current working app version as 0.1.4", () => {
-    expect(APP_VERSION).toBe("0.1.4");
+  it("defines current working app version as 0.1.5", () => {
+    expect(APP_VERSION).toBe("0.1.5");
   });
 });
 
 describe("sanitized release note model", () => {
-  it("exposes current development version 0.1.4 truthfully with required metadata", () => {
-    expect(Array.isArray(RELEASE_NOTES)).toBe(true);
-    expect(RELEASE_NOTES.length).toBeGreaterThan(0);
-
-    const current = RELEASE_NOTES[0];
-    expect(current).toBeDefined();
-    if (!current) throw new Error('missing current entry');
-    expect(current.version).toBe("0.1.4");
-    expect(current.status).toBe("development");
-    expect(typeof current.title).toBe("string");
-    expect(current.title.length).toBeGreaterThan(0);
-    const formal = RELEASE_NOTES.find((entry) => entry.version === "0.1.3");
-    expect(formal?.status).toBe("released");
-    expect(typeof current.date).toBe("string");
-    expect(current.date.length).toBeGreaterThan(0);
-    expect(Array.isArray(current.highlights)).toBe(true);
-    expect(current.highlights.length).toBeGreaterThan(0);
-  });
-
-
-  it("keeps v0.1.3 release history aligned with the published hardening release and does not backdate v0.1.4 push work", () => {
-    const current = RELEASE_NOTES.find((entry) => entry.version === "0.1.4");
-    const previous = RELEASE_NOTES.find((entry) => entry.version === "0.1.3");
-    expect(current).toBeDefined();
-    expect(previous).toBeDefined();
-    if (!current || !previous) throw new Error("missing release history");
-
-    const currentText = [current.title, ...current.highlights, ...(current.details ?? [])].join(" ");
-    const previousText = [previous.title, ...previous.highlights, ...(previous.details ?? [])].join(" ");
-    expect(currentText).toMatch(/推播/);
-    expect(currentText).toMatch(/來源|額度種類|耗用/);
-    expect(previousText).toMatch(/新鮮|過期|帳號|隔離|同步/);
-    expect(previousText).not.toMatch(/iPhone|Android|推播通知設定/);
+  it("lists published releases in both languages with the current release first", () => {
+    expect(RELEASE_NOTES.map(({ version }) => version)).toEqual(["0.1.5", "0.1.3", "0.1.2"]);
+    expect(RELEASE_NOTES[0]?.version).toBe(APP_VERSION);
+    for (const entry of RELEASE_NOTES) {
+      expect(entry.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(entry.highlights.length).toBeGreaterThan(0);
+      expect(entry.english.highlights.length).toBeGreaterThan(0);
+    }
+    const latest = RELEASE_NOTES[0];
+    if (!latest) throw new Error('Missing published release');
+    expect(latest.date).toBe("2026-12-06");
+    expect(latest.highlights.join(" ")).toMatch(/180 天|通知|配對|簽章/);
+    expect(latest.highlights.join(" ")).not.toMatch(/iPhone|Android|推播通知設定/);
   });
 
   it("strictly sanitizes user-facing release notes from private internals and secrets", () => {
@@ -80,6 +60,9 @@ describe("sanitized release note model", () => {
         entry.date,
         ...(entry.highlights ?? []),
         ...(entry.details ?? []),
+        entry.english.title,
+        ...entry.english.highlights,
+        ...(entry.english.details ?? []),
       ];
 
       for (const text of textsToScan) {

@@ -61,10 +61,10 @@ test('backend, package, and repository identities are preserved without renaming
   }
 });
 
-test('version sources cannot silently drift from root/workspace package version 0.1.4', async () => {
+test('version sources cannot silently drift from root/workspace package version 0.1.5', async () => {
   const rootPkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
-  const expectedVersion = '0.1.4';
-  assert.equal(rootPkg.version, expectedVersion, 'root package version must be 0.1.4');
+  const expectedVersion = '0.1.5';
+  assert.equal(rootPkg.version, expectedVersion, 'root package version must be 0.1.5');
 
   for (const ws of rootPkg.workspaces ?? []) {
     const wsPkg = JSON.parse(
@@ -82,11 +82,11 @@ test('version sources cannot silently drift from root/workspace package version 
   const brandContent = fs.readFileSync(brandFile, 'utf8');
   assert.match(
     brandContent,
-    /export const APP_VERSION = ['"`]0\.1\.4['"`]/,
-    'packages/core/src/brand.ts APP_VERSION must match 0.1.4',
+    /export const APP_VERSION = ['"`]0\.1\.5['"`]/,
+    'packages/core/src/brand.ts APP_VERSION must match 0.1.5',
   );
-  assert.match(brandContent, /version: ['"`]0\.1\.4['"`][\s\S]*?status: ['"`]development['"`]/, 'v0.1.4 must be marked development until a formal public Release exists');
+  assert.match(brandContent, /version: ['"`]0\.1\.5['"`]/, 'the release must appear in published release notes');
   const readme = fs.readFileSync(path.resolve('README.md'), 'utf8');
-  assert.match(readme, /最新正式公開 Release.*v0\.1\.3/i);
-  assert.match(readme, /目前.*開發版本.*v0\.1\.4/i);
+  assert.match(readme, /最新正式公開 Release.*v0\.1\.5/i);
+  assert.doesNotMatch(readme, /v0\.1\.5.*(?:開發|候選|尚未建立)/i);
 });

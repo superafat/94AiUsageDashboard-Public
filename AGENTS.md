@@ -1,13 +1,13 @@
 # 94AiUsageDashboard 專案指引
 
-全域規則見 `~/.codex/AGENTS.md`；這裡只記錄本專案特有、無法從程式碼直接看出的限制。`tests/docs.test.mjs` 會檢查本檔必須含下列英文關鍵詞，改寫時保留：read-only、DevControl、allocation、reset credits、credentials、Keychain、invented balances、estimates、Reset Credit R2、explicit user confirmation、paired Mac、Journal、automatic reset ... forbidden、device-wide、兩個環境變數名與 `r3_authorization_required`。
+本倉提供完整的產品安全及本機驗證規則。完成工作時，執行受影響檢查、核對本機與遠端版本，將結果、證據、未完事項及下一步寫入本倉 GitHub Issue 或 PR，再回讀確認。日常協作工具為 Codex、AGY、Claude Code。
 
 ## 產品定位
 
 - 只讀遙測（read-only telemetry）：帳號範圍的額度、用量歷史與重置時間；唯一受限的寫入是下方的 Reset Credit R2。
-- 不是控制器：不派工（work allocation 屬 `94AiDevControl`）、不啟動代理、不買額度或超額、不集中管理 provider credentials、不自動重置 reset credits、遙測不可用時不阻擋開發。
+- 不是控制器：不派工（work allocation 屬 外部 DevControl 開發控制器）、不啟動代理、不買額度或超額、不集中管理 provider credentials、不自動重置 reset credits、遙測不可用時不阻擋開發。
 - 同步以帳號為範圍、裝置隔離；未知、過期或共用池的觀測不可變成 invented balances 或額外獨立額度。
-- 版本狀態：`v0.1.4` 開發中，最新正式公開 release 仍是 `v0.1.3`（`tests/version-release.test.mjs` 會核對）。
+- 版本狀態：最新正式公開 release 為 `v0.1.5`（`tests/version-release.test.mjs` 會核對）。
 
 ## Reset Credit R2 契約
 

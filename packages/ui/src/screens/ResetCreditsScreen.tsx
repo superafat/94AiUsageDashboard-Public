@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PushProducerRecord, UsageSnapshot } from '@94ai/core';
-import { resolveResetCredits } from '@94ai/core';
+import { isSnapshotStale, resolveResetCredits } from '@94ai/core';
 import type { ResetCommandProgress, ResetCommandService, ResetVerifiedInventory } from '@94ai/client';
 import { ResetCreditList } from '../components/ResetCreditList';
-import { providerFamily } from '../provider-display';
+import { accountLabel, activeSources, providerFamily } from '../provider-display';
 
 const PRODUCER_FRESHNESS_MS = 10 * 60_000;
 
@@ -78,8 +78,12 @@ export function ResetCreditsScreen({
   userId?: string;
   resetCommands?: ResetCommandService | undefined;
 }) {
-  const codex = items.find((item) => providerFamily(item.providerId) === 'codex');
-  const resource = codex?.resources.rateLimitResets;
+  // Stopped legacy sources (superseded by live account-scoped ones) carry outdated reset credits.
+  const codex = activeSources(items, now).filter((item) => providerFamily(item.providerId) === 'codex');
+  const singleSource = codex.length === 1 ? codex[0] : undefined;
+  const observedResource = singleSource?.resources.rateLimitResets;
+  const resource = observedResource?.kind === 'balance' ? observedResource : undefined;
+  const staleObservation = Boolean(resource && singleSource && isSnapshotStale(singleSource, now));
   const resolved = resolveResetCredits(resource, now);
   const nowMs = now.getTime();
   const [producers, setProducers] = useState<PushProducerRecord[]>([]);
@@ -197,9 +201,16 @@ export function ResetCreditsScreen({
   const paired = Boolean(resetCommands && userId && producer && resetCommands.getPairing(userId, producer.deviceId));
 
   return <section className="product-screen reset-screen">
-    <header className="screen-heading"><div><p className="screen-eyebrow">{codex ? 'Codex' : '重置券'}</p><h1>重置額度</h1><p>查看免費重置券與到期時間。</p></div></header>
-    <section className="reset-hero"><span className="reset-hero__icon" aria-hidden="true">↻</span><div><span>目前可用</span><strong>{codex ? resolved.availableCount : 0}</strong><small>{codex ? `張重置券${resolved.expiredCount > 0 ? `（另有 ${resolved.expiredCount} 張已過期）` : ''}` : '尚無已啟用的來源'}</small></div></section>
-    <section className="section"><div className="section-title-row"><div><p className="screen-eyebrow">可用重置券</p><h2>可用額度</h2></div></div><ResetCreditList resource={codex ? resource : undefined} now={now} /></section>
+    <header className="screen-heading"><div><p className="screen-eyebrow">{codex.length ? 'Codex' : '重置券'}</p><h1>重置額度</h1><p>查看免費重置券與到期時間。</p></div></header>
+    <section className="reset-hero"><span className="reset-hero__icon" aria-hidden="true">↻</span><div><span>{resource ? staleObservation ? '上次觀測' : '目前可用' : '重置券概況'}</span><strong>{resource ? resolved.availableCount : codex.length > 1 ? '依來源查看' : '尚無資料'}</strong><small>{resource ? `張重置券${resolved.expiredCount > 0 ? `（另有 ${resolved.expiredCount} 張已過期）` : ''}` : '重置券數量依來源提供'}</small></div></section>
+    {staleObservation ? <div className="home-alert" role="status"><strong>重置券資料較舊</strong><span>實際可用張數等待 Mac 更新。</span></div> : null}
+    <section className="section"><div className="section-title-row"><div><p className="screen-eyebrow">可用重置券</p><h2>可用額度</h2></div></div>{codex.length > 1 ? codex.map((item, index) => {
+      const label = accountLabel(item, codex);
+      return <section key={JSON.stringify([item.deviceId, item.providerId])}>
+        <h3>Codex · {label === '舊版來源' ? `${label} ${index + 1}` : label ?? `Mac ${index + 1}`}</h3>
+        <ResetCreditList resource={item.resources.rateLimitResets} now={now} stale={isSnapshotStale(item, now)} />
+      </section>;
+    }) : <ResetCreditList resource={resource} now={now} stale={staleObservation} />}</section>
 
     {hasCommandLane ? <section className="section reset-command-panel" aria-label="重置券安全操作">
       <div className="section-title-row"><div><p className="screen-eyebrow">已配對的 Mac</p><h2>安全使用重置券</h2></div></div>

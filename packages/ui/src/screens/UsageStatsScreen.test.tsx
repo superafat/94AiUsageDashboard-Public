@@ -40,6 +40,38 @@ function usage(providerId: string, deviceId: string): UsageSnapshot {
 }
 
 describe('UsageStatsScreen', () => {
+  it('describes partial source coverage and excludes it from exact totals and trends', () => {
+    const partial = { ...history('codex', true), sourceRevision: 'local-codex-v1-partial' };
+    render(<UsageStatsScreen items={[partial]} now={new Date('2026-09-06T10:00:00.000Z')} />);
+    expect(screen.getByRole('status', { name: '部分歷史資料仍在讀取' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Token 使用量' })).toHaveTextContent('資料未取得');
+    expect(screen.queryByRole('img', { name: /每日 Token 使用趨勢/ })).not.toBeInTheDocument();
+  });
+
+  it('tells the user when days carried from a previous source are excluded from totals', () => {
+    const now = new Date('2026-09-06T10:00:00.000Z');
+    const plain = history('codex', true);
+    const carried: UsageHistorySnapshot = { ...plain, daily: plain.daily.map((day, index) => index < 10
+      ? { ...day, completeness: 'unverified', completenessReason: 'source_changed', carriedFrom: 'a'.repeat(32) }
+      : day) };
+    render(<UsageStatsScreen items={[carried]} now={now} />);
+    expect(screen.getByRole('status', { name: '部分日期資料未完成確認' })).toBeInTheDocument();
+  });
+
+  it('keeps per-day partial or conflicting history in the statistics and labels those dates as unconfirmed', () => {
+    const now = new Date('2026-09-06T10:00:00.000Z');
+    const plain = history('codex', true);
+    const { rerender } = render(<UsageStatsScreen items={[plain]} now={now} />);
+    expect(screen.queryByRole('status', { name: '部分日期資料未完成確認' })).toBeNull();
+    const marked: UsageHistorySnapshot = { ...plain, daily: plain.daily.map((day, index) => index === 28
+      ? { ...day, completeness: 'conflict', completenessReason: 'legacy_native_mismatch',
+        conflict: { nativeTokens: 1, nativeSourceRevision: 'local-codex-v1' } }
+      : day) };
+    rerender(<UsageStatsScreen items={[marked]} now={now} />);
+    expect(screen.getByRole('status', { name: '部分日期資料未完成確認' })).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: '部分歷史資料仍在讀取' })).toBeNull();
+  });
+
   it('switches day, 7-day and 30-day summaries without inventing incomplete cost', () => {
     render(<UsageStatsScreen items={[history('codex', true), history('antigravity', false)]} now={new Date('2026-09-06T10:00:00.000Z')} />);
     expect(screen.getByRole('heading', { name: '使用統計' })).toBeInTheDocument();
@@ -204,41 +236,39 @@ describe('UsageStatsScreen', () => {
     expect(within(tokenCard).getByText('196.0M')).toBeInTheDocument();
   });
 
-  it('surfaces visible alert on ambiguous_overlap and excludes uncertain tokens from statistics', () => {
+  it('announces ambiguous_overlap dates as a status notice and counts each shared date from no device', () => {
     const validSnap = history('codex', true);
-    const uncertainSnap: UsageHistorySnapshot = {
+    // A combined doc without declared coverage from another Mac, reporting a date device-1 also reported.
+    const overlappingSnap: UsageHistorySnapshot = {
       schemaVersion: 1,
       userId: 'alice',
       deviceId: 'device-uncertain',
-      providerId: 'claude',
+      providerId: 'codex',
       syncedAt: '2026-09-06T10:00:00.000Z',
       currency: 'USD',
+      sourceScope: 'combined',
       periods: {},
       daily: [
         { date: '2026-09-06', tokens: 50_000_000, estimatedCostUsd: 50, finalized: true },
       ],
-      hasConflict: true,
-      uncertainCoverage: true,
-      conflictReason: 'ambiguous_overlap',
     };
 
     const { container } = render(
       <UsageStatsScreen
-        items={[validSnap, uncertainSnap]}
+        items={[validSnap, overlappingSnap]}
         now={new Date('2026-09-06T10:00:00.000Z')}
       />,
     );
 
-    const alert = screen.getByRole('alert', { name: '資料衝突警告' });
-    expect(alert).toHaveTextContent(/ambiguous_overlap/);
-    expect(alert).toHaveTextContent(/重疊來源已閉合保護/);
+    expect(screen.getByRole('status', { name: '部分日期不計入統計' }))
+      .toHaveTextContent('有 1 天的資料同時來自多台無法確認關係的裝置，這些日期不計入統計，其餘日期照常顯示。');
+    expect(screen.queryByRole('alert', { name: '資料衝突警告' })).not.toBeInTheDocument();
+    expect(container.querySelector('.history-provider-card--conflict')).not.toBeInTheDocument();
+    expect(screen.queryByText('暫不計入統計')).not.toBeInTheDocument();
 
-    expect(container.querySelector('.history-provider-card--conflict')).toBeInTheDocument();
-    expect(screen.getByText('⚠️ 資料衝突 (ambiguous_overlap)')).toBeInTheDocument();
-    expect(screen.getByText('暫不計入統計')).toBeInTheDocument();
-
+    // 7d = 08-31..09-06 from device-1 (25M..31M) minus the shared 09-06 (31M from device-1, 50M from the other Mac).
     const tokenCard = screen.getByRole('region', { name: 'Token 使用量' });
-    expect(tokenCard).not.toHaveTextContent('50.00M');
+    expect(within(tokenCard).getByText('165.0M')).toBeInTheDocument();
   });
 
   it('pre-conflicted snapshot with non-empty daily rows contributes neither totals nor trend chart data', () => {
@@ -265,9 +295,9 @@ describe('UsageStatsScreen', () => {
       />,
     );
 
-    // Totals must be 0
+    // Unconfirmed history must not appear as a measured zero.
     const tokenCard = screen.getByRole('region', { name: 'Token 使用量' });
-    expect(tokenCard).toHaveTextContent('0');
+    expect(tokenCard).toHaveTextContent('資料未取得');
     expect(tokenCard).not.toHaveTextContent('88');
     expect(tokenCard).not.toHaveTextContent('99');
     expect(tokenCard).not.toHaveTextContent('187');

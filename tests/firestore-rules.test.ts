@@ -76,6 +76,24 @@ describe('Firestore usage snapshot rules', () => {
     await assertSucceeds(getDocs(snapshots));
   });
 
+  it('isolates v2 accounts by UID, device, and document key while keeping legacy rows readable', async () => {
+    const alice = env.authenticatedContext('alice').firestore();
+    const bob = env.authenticatedContext('bob').firestore();
+    const accountIds = ['codex.ou2.' + 'a'.repeat(32), 'codex.ou2.' + 'b'.repeat(32)];
+    await assertSucceeds(setDoc(doc(alice, path('alice')), valid('alice')));
+    for (const providerId of accountIds) {
+      const accountPath = path('alice').replace(/codex$/, providerId);
+      const snapshot = { ...valid('alice'), providerId, sourceVersion: 'openusage.limits.v2' };
+      await assertSucceeds(setDoc(doc(alice, accountPath), snapshot));
+      await assertSucceeds(getDoc(doc(alice, accountPath)));
+      await assertFails(getDoc(doc(bob, accountPath)));
+      await assertFails(setDoc(doc(bob, accountPath), snapshot));
+      await assertFails(setDoc(doc(alice, accountPath), { ...snapshot, deviceId: 'device-2' }));
+      await assertFails(setDoc(doc(alice, accountPath), { ...snapshot, providerId: 'codex' }));
+    }
+    await assertSucceeds(getDoc(doc(alice, path('alice'))));
+  });
+
   it('rejects invalid schema and oversized resource maps', async () => {
     const alice = env.authenticatedContext('alice').firestore();
     await assertFails(setDoc(doc(alice, path('alice')), { ...valid('alice'), access_token: 'secret' }));
@@ -101,6 +119,63 @@ describe('Firestore usage snapshot rules', () => {
     await assertFails(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: [{ date: '2026-09-06', tokens: 10, finalized: true, prompt: 'private' }] }));
     await assertFails(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: [{ date: '2026-09-06', tokens: 10, finalized: true, token: 'secret' }] }));
     await assertFails(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: Array.from({ length: 36 }, (_, i) => ({ date: `2026-08-${String(i + 1).padStart(2, '0')}`, tokens: i, finalized: true })) }));
+  });
+
+  it('accepts bounded per-day completeness markers and rejects malformed or secret-bearing ones', async () => {
+    const alice = env.authenticatedContext('alice').firestore();
+    const conflict = { cloudSourceRevision: 'legacy', nativeTokens: 90, nativeSourceRevision: 'local-codex-v1' };
+    const marked = [
+      { date: '2026-09-04', tokens: 100, estimatedCostUsd: 1, finalized: true, completeness: 'conflict', completenessReason: 'legacy_native_mismatch', conflict },
+      { date: '2026-09-05', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+      { date: '2026-09-06', tokens: 5, finalized: false, completeness: 'unverified', completenessReason: 'native_not_observed' },
+    ];
+    await assertSucceeds(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: marked }));
+    await assertSucceeds(writeUsageHistory(alice, 'alice', { ...validHistory('alice'), daily: marked } as import('@94ai/core').UsageHistorySnapshot));
+    // Worst case for the rules expression budget on the agent's write path: full five-row chunks of conflicts.
+    const fullConflict = { ...conflict, cloudSourceRevision: '2026-09-23T10:00:00.000Z', nativeEstimatedCostUsd: 0.9 };
+    const conflicts = Array.from({ length: 10 }, (_, i) => ({ ...marked[0]!, date: `2026-09-${String(i + 1).padStart(2, '0')}`, conflict: fullConflict }));
+    await assertSucceeds(writeUsageHistory(alice, 'alice', { ...validHistory('alice'), daily: conflicts } as import('@94ai/core').UsageHistorySnapshot));
+    await assertFails(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: [{ ...marked[1]!, completenessReason: 'legacy_native_mismatch' }] }));
+    const rejectRow = (row: Record<string, unknown>) => assertFails(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: [row] }));
+    const partial = marked[1]!;
+    await rejectRow({ ...partial, completeness: 'complete' });
+    await rejectRow({ ...partial, completenessReason: 'free text' });
+    await rejectRow({ ...partial, finalized: true });
+    await rejectRow({ date: '2026-09-05', tokens: 30, finalized: false, completeness: 'partial' });
+    await rejectRow({ date: '2026-09-05', tokens: 30, finalized: false, completenessReason: 'source_incomplete' });
+    await rejectRow({ ...partial, conflict });
+    await rejectRow({ date: '2026-09-04', tokens: 100, finalized: true, completeness: 'conflict', completenessReason: 'legacy_native_mismatch' });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, prompt: 'private' } });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, nativeTokens: -1 } });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, nativeSourceRevision: 'x'.repeat(201) } });
+    await rejectRow({ ...marked[0]!, conflict: 'conflict' });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, nativeTokens: '90' } });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, cloudSourceRevision: '' } });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, cloudSourceRevision: 'free text with spaces' } });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, nativeEstimatedCostUsd: '1' } });
+    await rejectRow({ ...marked[0]!, conflict: { ...conflict, cloudTokens: 100 } });
+    await rejectRow({ ...partial, completeness: 1 });
+    // Rows kept across a legacy source change keep their settled flag and an opaque source key.
+    const carried = { date: '2026-09-03', tokens: 9, finalized: true, completeness: 'unverified', completenessReason: 'source_changed', carriedFrom: 'a'.repeat(32) };
+    await assertSucceeds(setDoc(doc(alice, historyPath('alice')), { ...validHistory('alice'), daily: [carried] }));
+    await rejectRow({ ...carried, carriedFrom: 'not-a-hash' });
+    await rejectRow({ ...carried, completenessReason: 'native_not_observed' });
+    await rejectRow({ ...partial, carriedFrom: 'a'.repeat(32) });
+    await rejectRow({ date: '2026-09-03', tokens: 9, finalized: true, completeness: 'unverified', completenessReason: 'source_changed' });
+  });
+
+  it('accepts a native document started over carried "Across your Macs" days (production shape)', async () => {
+    const alice = env.authenticatedContext('alice').firestore();
+    const day = (offset: number) => new Date(Date.UTC(2026, 8, 14 + offset)).toISOString().slice(0, 10);
+    // 35 carried combined days (some unsettled), then 40 native days with one partial day.
+    const carriedRows = Array.from({ length: 35 }, (_, i) => ({ date: day(i), tokens: 1_000, finalized: i % 7 !== 0,
+      completeness: 'unverified', completenessReason: 'source_changed', carriedFrom: 'b'.repeat(32) }));
+    const nativeRows = Array.from({ length: 40 }, (_, i) => i === 20
+      ? { date: day(35 + i), tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' }
+      : { date: day(35 + i), tokens: 100, finalized: true });
+    const snapshot = { ...validHistory('alice'), syncedAt: '2026-11-30T10:00:00.000Z', sourceScope: 'device-local', sourceId: 'codex:local-usage:device-1',
+      sourceRevision: 'local-codex-v1', periods: { last30Days: { tokens: 2_930 } }, daily: [...carriedRows, ...nativeRows] };
+    await assertSucceeds(writeUsageHistory(alice, 'alice', snapshot as import('@94ai/core').UsageHistorySnapshot));
   });
 
 

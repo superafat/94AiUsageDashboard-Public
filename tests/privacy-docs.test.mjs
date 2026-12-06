@@ -11,7 +11,7 @@ test('privacy and app distribution boundaries are explicit',()=>{
  assert.match(privacy,/35.*天.*(?:Token|費用)/is);
  assert.match(privacy,/180.*天.*(?:Token|費用)/is);
  assert.doesNotMatch(privacy,/目前 v0\.1\.2/);
- assert.match(privacy,/v0\.1\.4.*開發|開發.*v0\.1\.4/is);
+ assert.match(privacy,/v0\.1\.5.*正式公開/is);
  assert.doesNotMatch(privacy,/所有資料.*完全.*不離開 Mac/);
  const app=fs.readFileSync('docs/app-distribution.md','utf8');
  for(const p of ['Google Play','App Store','Capacitor','Mac','Self-hosted']) assert.match(app,new RegExp(p,'i'));

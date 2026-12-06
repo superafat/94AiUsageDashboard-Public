@@ -2,7 +2,7 @@
 import path from 'node:path';
 import { loadAgentAuthConfig, loginWithGoogle } from './auth';
 import { MacOSKeychainCredentialStore } from './credential-store';
-import { formatSafeError, formatSyncStatus, runSync } from './sync';
+import { formatSafeError, formatSyncStatus, hasNoUsableQuota, runSync } from './sync';
 import { formatDoctorHuman, formatDoctorJson, runDoctor } from './doctor';
 import { runSetupStep, runSetupWorkflow } from './setup-actions';
 import { installBackgroundSync, uninstallBackgroundSync } from './background';
@@ -42,7 +42,7 @@ async function main(): Promise<void> {
     const config = loadAgentAuthConfig(process.env);
     const result = await runSync(config, store);
     console.log(formatSyncStatus(result));
-    if (result.preferenceErrorCode) process.exitCode = 1;
+    if (result.preferenceErrorCode || hasNoUsableQuota(result)) process.exitCode = 1;
     return;
   }
   if (command === 'install') {
@@ -69,7 +69,7 @@ async function main(): Promise<void> {
       }),
       sync: async () => {
         const synced = await runSync(getConfig(), store);
-        if (synced.preferenceErrorCode) throw new Error(formatSyncStatus(synced));
+        if (synced.preferenceErrorCode || hasNoUsableQuota(synced)) throw new Error(formatSyncStatus(synced));
       },
     });
     if (result.state === 'manual') {

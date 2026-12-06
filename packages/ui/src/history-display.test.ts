@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { UsageHistorySnapshot, UsageSnapshot } from '@94ai/core';
-import { historyForDisplay } from './history-display';
+import { historyForDisplay, isPartialHistory } from './history-display';
 
 function snapshot(
   providerId: string,
@@ -177,5 +177,13 @@ describe('historyForDisplay', () => {
     ]);
 
     expect(items.map((item) => item.providerId)).toEqual(['codex@personal', 'codex@work']);
+  });
+});
+
+describe('isPartialHistory', () => {
+  it.each(['codex', 'claude', 'antigravity'])('recognizes a partial native %s scan', (provider) => {
+    const item = snapshot(provider, 'mac', '2026-09-23T01:00:00.000Z', []);
+    expect(isPartialHistory({ ...item, sourceRevision: `local-${provider}-v1-partial` })).toBe(true);
+    expect(isPartialHistory({ ...item, sourceRevision: `local-${provider}-v1` })).toBe(false);
   });
 });

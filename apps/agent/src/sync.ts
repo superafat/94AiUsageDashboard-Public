@@ -1,8 +1,8 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseProviderPreference, parseUsageSnapshot, providerFamilyOf, resolveFamilyEnabled, validateResetIdentifier, type DeviceHealthSnapshot, type ProviderPreference, type UsageHistorySnapshot, type UsageSnapshot } from '@94ai/core';
+import { isSnapshotStale, parseProviderPreference, parseUsageSnapshot, providerFamilyOf, resolveFamilyEnabled, validateResetIdentifier, type DeviceHealthSnapshot, type ProviderPreference, type UsageHistorySnapshot, type UsageSnapshot } from '@94ai/core';
 import {
   deleteResetInventoryRest,
   readProviderPreferencesRest,
@@ -13,20 +13,24 @@ import {
   writeResetInventoryRest,
   writeResetTerminalResultRest,
   writeUsageHistoryRest,
-  writeUsageSnapshotRest,
 } from '@94ai/firebase';
-import { normalizeOpenUsageLimits, readLegacyUsageHistory, type ProviderHistoryInput } from '@94ai/openusage';
+import { LOCAL_HISTORY_PROVIDER_IDS, isLimitsEnvelope, normalizeOpenUsageLimits, readAgyStatusLineQuota, readLegacyUsageHistory, readLocalUsageHistory, type LocalHistoryProviderId, type LocalUsageHistoryResult, type ProviderHistoryInput } from '@94ai/openusage';
 import { createAuthenticatedFirebaseContext, type AgentAuthConfig, type AuthenticatedFirebaseContext } from './auth';
 import { MacOSKeychainCredentialStore, type CredentialStore } from './credential-store';
 import { getDeviceLineage, getOrCreateDeviceId, type DeviceLineageResult } from './device-id';
 import { buildHistorySnapshot, mergeHistory } from './history-sync';
 import { backgroundSyncInstalled } from './background';
-import { readPreferredLimits } from './engine-select';
+import { AgentSetupError, readPreferredLimits, type AgentSetupErrorCode } from './engine-select';
 import { runPushNotificationSync } from './push-runtime';
 import { getOrCreateLocalPushKeys } from './local-push-keys';
 import { ResetCommandJournal } from './reset-command-journal';
 import { CodexResetAdapter } from './codex-reset-adapter';
 import { runResetCommandSync } from './reset-command-runtime';
+
+import { createHistorySchedule, type HistoryAttempt, type HistorySchedule } from './history-schedule';
+import { createQuotaSnapshotWriter, type QuotaSnapshotWriteResult } from './quota-watermarks';
+import { createFirestoreQuotaTransport, isHistoryUnchanged, withCompanionSyncLock } from './sync-reliability';
+import { writeSyncState } from './sync-state';
 
 import { SENSITIVE_PATTERN } from '@94ai/core';
 
@@ -69,6 +73,8 @@ export function formatSafeError(error: unknown): string {
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
+class SyncDeadlineError extends Error {}
+
 async function withTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
   ms: number,
@@ -78,8 +84,9 @@ async function withTimeout<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      controller.abort(new Error(`${label} timed out after ${ms}ms`));
-      reject(new Error(`${label} timed out after ${ms}ms`));
+      const error = new SyncDeadlineError(`${label} timed out after ${ms}ms`);
+      controller.abort(error);
+      reject(error);
     }, ms);
   });
   try {
@@ -97,9 +104,11 @@ export interface SyncDependencies {
   getDeviceId: (signal?: AbortSignal) => Promise<string>;
   getAuthContext: (signal?: AbortSignal) => Promise<AuthenticatedFirebaseContext>;
   fetchLimits: (signal?: AbortSignal) => Promise<unknown>;
-  writeSnapshot: (auth: AuthenticatedFirebaseContext, snapshot: UsageSnapshot, signal?: AbortSignal) => Promise<void>;
+  fetchAgyStatusLine?: (auth: AuthenticatedFirebaseContext, deviceId: string, syncedAt: string, signal?: AbortSignal) => Promise<UsageSnapshot | undefined>;
+  writeSnapshot: (auth: AuthenticatedFirebaseContext, snapshot: UsageSnapshot, signal?: AbortSignal) => Promise<void | QuotaSnapshotWriteResult>;
   fetchPreferences?: (auth: AuthenticatedFirebaseContext, signal?: AbortSignal) => Promise<ProviderPreference[]>;
-  fetchHistory?: (signal?: AbortSignal, deviceId?: string) => Promise<ProviderHistoryInput[]>;
+  fetchHistory?: (signal?: AbortSignal, deviceId?: string, sourceVersion?: string, userId?: string, enabled?: readonly LocalHistoryProviderId[]) => Promise<ProviderHistoryInput[] | LocalUsageHistoryResult>;
+  historySchedule?: (userId: string, deviceId: string) => HistorySchedule;
   readHistory?: (auth: AuthenticatedFirebaseContext, providerId: string, deviceId: string, signal?: AbortSignal) => Promise<UsageHistorySnapshot | undefined>;
   writeHistory?: (auth: AuthenticatedFirebaseContext, snapshot: UsageHistorySnapshot, signal?: AbortSignal) => Promise<void>;
   getLineage?: (signal?: AbortSignal) => Promise<DeviceLineageResult>;
@@ -123,9 +132,11 @@ export interface SyncDependencies {
 export interface SyncResult {
   providerCount: number;
   historyProviderCount: number;
+  writtenProviderCount?: number;
   syncedAt: string;
   historyErrorCode?: 'history_source_unavailable' | 'history_write_failed';
   providerErrorCode?: 'provider_write_failed';
+  limitsErrorCode?: AgentSetupErrorCode | 'limits_no_fresh_data' | 'limits_partial';
   preferenceErrorCode?: 'preferences_read_failed';
   pushErrorCode?: 'push_dispatch_failed' | 'push_keys_failed';
   resetCommandErrorCode?: 'reset_command_failed';
@@ -133,9 +144,15 @@ export interface SyncResult {
   partialFailure?: boolean;
 }
 
+export function hasNoUsableQuota(result: SyncResult): boolean {
+  return result.providerCount === 0 || result.limitsErrorCode === 'limits_no_fresh_data';
+}
+
 export function formatSyncStatus(result: SyncResult): string {
   if (result.preferenceErrorCode) return '未同步：資料來源設定讀取失敗；保留既有資料，待下次重試。';
   const summary = `${result.providerCount} 個額度來源，${result.historyProviderCount} 個歷史來源，${result.syncedAt}`;
+  if (result.providerErrorCode && result.providerCount === 0) return '已讀取額度，暫時無法寫入同步服務。';
+  if (hasNoUsableQuota(result)) return `沒有可同步的新額度，保留上次成功同步的資料（${summary}）。`;
   if (result.partialFailure || result.providerErrorCode || result.historyErrorCode) return `同步部分完成：${summary}`;
   return `同步完成：${summary}`;
 }
@@ -145,7 +162,7 @@ export async function runSyncWithDependencies(deps: SyncDependencies): Promise<S
   const auth = await withTimeout((signal) => deps.getAuthContext(signal), timeoutMs, 'getAuthContext');
   try {
     const deviceId = await withTimeout((signal) => deps.getDeviceId(signal), timeoutMs, 'getDeviceId');
-    const syncedAt = deps.now().toISOString();
+    let syncedAt = deps.now().toISOString();
 
     let activePreferences: ProviderPreference[] | undefined;
     let preferenceErrorCode: SyncResult['preferenceErrorCode'];
@@ -195,8 +212,49 @@ export async function runSyncWithDependencies(deps: SyncDependencies): Promise<S
       preferencesMap[parsed.family] = parsed.enabled;
     }
 
-    const raw = await withTimeout((signal) => deps.fetchLimits(signal), timeoutMs, 'fetchLimits');
-    const snapshots = normalizeOpenUsageLimits(raw, { userId: auth.uid, deviceId, syncedAt });
+    let sourceVersion: string | undefined;
+    let snapshots: UsageSnapshot[] = [];
+    let limitsErrorCode: SyncResult['limitsErrorCode'];
+    try {
+      const raw = await withTimeout((signal) => deps.fetchLimits(signal), timeoutMs, 'fetchLimits');
+      syncedAt = deps.now().toISOString();
+      if (!isLimitsEnvelope(raw)) throw new AgentSetupError('cli_invalid_output');
+      sourceVersion = raw.schema;
+      snapshots = normalizeOpenUsageLimits(raw, { userId: auth.uid, deviceId, syncedAt })
+        .filter((item) => !(
+          providerFamilyOf(item.providerId) === 'antigravity'
+          && (item.sourceVersion?.startsWith('openusage.limits.') ?? false)
+        ));
+      const nonAgRawProviderCount = Object.keys(raw.providers)
+        .filter((key) => providerFamilyOf(key) !== 'antigravity')
+        .length;
+      if (sourceVersion === 'openusage.limits.v2' && (snapshots.some((item) => item.stale)
+        || snapshots.length < nonAgRawProviderCount)) {
+        limitsErrorCode = 'limits_partial';
+      }
+    } catch (error) {
+      // Quota-only callers retain the original failure contract. Full Companion runs
+      // still collect independent history and publish bounded health diagnostics.
+      if (!deps.fetchHistory && !deps.writeHealth) throw error;
+      limitsErrorCode = error instanceof AgentSetupError ? error.code
+        : error instanceof SyncDeadlineError ? 'cli_timeout' : 'engine_error';
+    }
+    const antigravityEnabled = !deps.fetchPreferences || resolveFamilyEnabled('antigravity', preferencesMap);
+    if (deps.fetchAgyStatusLine && antigravityEnabled) {
+      try {
+        const officialSnapshot = await withTimeout(
+          (signal) => deps.fetchAgyStatusLine!(auth, deviceId, syncedAt, signal),
+          timeoutMs,
+          'fetchAgyStatusLine',
+        );
+        if (officialSnapshot) {
+          snapshots.push(officialSnapshot);
+          sourceVersion ??= officialSnapshot.sourceVersion;
+        }
+      } catch {
+        // Missing or unreadable official statusLine input keeps quota unknown without breaking healthy providers.
+      }
+    }
     const eligibleSnapshots = deps.fetchPreferences
       ? snapshots.filter((snapshot) => {
           const family = providerFamilyOf(snapshot.providerId);
@@ -205,13 +263,23 @@ export async function runSyncWithDependencies(deps: SyncDependencies): Promise<S
       : snapshots;
 
     let providerSuccessCount = 0;
+    let writtenProviderCount = 0;
     const failedProviders: string[] = [];
     const successfulSnapshots: UsageSnapshot[] = [];
 
     for (const snapshot of eligibleSnapshots) {
+      if (isSnapshotStale(snapshot, deps.now())) {
+        limitsErrorCode ??= 'limits_partial';
+        continue;
+      }
       try {
         const safe = parseUsageSnapshot(JSON.parse(serializeSafeSnapshot(snapshot)) as unknown);
-        await withTimeout((signal) => deps.writeSnapshot(auth, safe, signal), timeoutMs, `writeSnapshot(${snapshot.providerId})`);
+        const outcome = await withTimeout((signal) => deps.writeSnapshot(auth, safe, signal), timeoutMs, `writeSnapshot(${snapshot.providerId})`);
+        if (outcome === 'superseded') {
+          limitsErrorCode ??= 'limits_partial';
+          continue;
+        }
+        if (outcome !== 'unchanged') writtenProviderCount += 1;
         providerSuccessCount += 1;
         successfulSnapshots.push(safe);
       } catch {
@@ -219,67 +287,96 @@ export async function runSyncWithDependencies(deps: SyncDependencies): Promise<S
       }
     }
 
+    const providerReadyCount = successfulSnapshots.filter((snapshot) =>
+      !snapshot.errorSummary && Object.keys(snapshot.resources).length > 0).length;
+    if (providerReadyCount === 0 && !limitsErrorCode) limitsErrorCode = 'limits_no_fresh_data';
     let historyProviderCount = 0;
     let historyErrorCode: SyncResult['historyErrorCode'];
     if (deps.fetchHistory && deps.readHistory && deps.writeHistory) {
+      let schedule: HistorySchedule | undefined;
+      let attempt: HistoryAttempt | undefined;
       try {
-        const incoming = await withTimeout((signal) => deps.fetchHistory!(signal, deviceId), timeoutMs, 'fetchHistory');
-        const eligibleHistory = deps.fetchPreferences
-          ? incoming.filter((provider) => {
-              const family = providerFamilyOf(provider.providerId);
-              return resolveFamilyEnabled(family, preferencesMap);
-            })
-          : incoming;
-        const lineage = deps.getLineage ? await deps.getLineage() : await getDeviceLineage();
-        for (const provider of eligibleHistory) {
-          try {
-            const rawNext = buildHistorySnapshot(provider, { userId: auth.uid, deviceId, syncedAt });
-            let next = rawNext;
-            if (lineage.verified && lineage.replacedDeviceId) {
-              next = {
-                ...rawNext,
-                replacedDeviceId: lineage.replacedDeviceId,
-                lineage: {
+        schedule = deps.historySchedule?.(auth.uid, deviceId);
+        const claim = schedule ? await schedule.claim(deps.now().getTime()) : undefined;
+        if (claim?.due === false) {
+          historyErrorCode = claim.attempt.errorCode;
+        } else {
+          attempt = claim?.attempt;
+          const enabled = LOCAL_HISTORY_PROVIDER_IDS.filter((family) => resolveFamilyEnabled(family, preferencesMap));
+          const batch = await withTimeout((signal) => deps.fetchHistory!(signal, deviceId, sourceVersion, auth.uid, enabled), timeoutMs, 'fetchHistory');
+          const incoming = Array.isArray(batch) ? batch : batch.providers;
+          const confirmedHistory = incoming.filter((source) => !source.sourceRevision?.endsWith('-partial'));
+          if ((!Array.isArray(batch) && batch.incomplete) || confirmedHistory.length < incoming.length) {
+            historyErrorCode = 'history_source_unavailable';
+          }
+          const eligibleHistory = deps.fetchPreferences
+            ? confirmedHistory.filter((provider) => {
+                const family = providerFamilyOf(provider.providerId);
+                return resolveFamilyEnabled(family, preferencesMap);
+              })
+            : confirmedHistory;
+          const lineage = deps.getLineage ? await deps.getLineage() : await getDeviceLineage();
+          for (const provider of eligibleHistory) {
+            try {
+              const rawNext = buildHistorySnapshot(provider, { userId: auth.uid, deviceId, syncedAt });
+              let next = rawNext;
+              if (lineage.verified && lineage.replacedDeviceId) {
+                next = {
+                  ...rawNext,
                   replacedDeviceId: lineage.replacedDeviceId,
-                  ...(lineage.predecessorDeviceIds ? { predecessorDeviceIds: lineage.predecessorDeviceIds } : {}),
-                },
-              };
-            } else if (lineage.unverifiedPredecessors && lineage.unverifiedPredecessors.length > 0) {
-              next = {
-                ...rawNext,
-                lineage: {
-                  predecessorDeviceIds: lineage.unverifiedPredecessors,
-                  unverified: true,
-                },
-              };
+                  lineage: {
+                    replacedDeviceId: lineage.replacedDeviceId,
+                    ...(lineage.predecessorDeviceIds ? { predecessorDeviceIds: lineage.predecessorDeviceIds } : {}),
+                  },
+                };
+              } else if (lineage.unverifiedPredecessors && lineage.unverifiedPredecessors.length > 0) {
+                next = {
+                  ...rawNext,
+                  lineage: {
+                    predecessorDeviceIds: lineage.unverifiedPredecessors,
+                    unverified: true,
+                  },
+                };
+              }
+              const previous = await withTimeout((signal) => deps.readHistory!(auth, provider.providerId, deviceId, signal), timeoutMs, `readHistory(${provider.providerId})`);
+              const merged = mergeHistory(previous, next, undefined, provider.incompleteRanges ? { incompleteRanges: provider.incompleteRanges } : {});
+              if (merged.sourceRevision?.endsWith('-partial')) {
+                historyErrorCode ??= 'history_source_unavailable';
+                continue;
+              }
+              if (!isHistoryUnchanged(previous, merged)) {
+                await withTimeout((signal) => deps.writeHistory!(auth, merged, signal), timeoutMs, `writeHistory(${provider.providerId})`);
+              }
+              historyProviderCount += 1;
+            } catch {
+              historyErrorCode = 'history_write_failed';
             }
-            const previous = await withTimeout((signal) => deps.readHistory!(auth, provider.providerId, deviceId, signal), timeoutMs, `readHistory(${provider.providerId})`);
-            await withTimeout((signal) => deps.writeHistory!(auth, mergeHistory(previous, next), signal), timeoutMs, `writeHistory(${provider.providerId})`);
-            historyProviderCount += 1;
-          } catch {
-            historyErrorCode = 'history_write_failed';
           }
         }
       } catch {
         historyErrorCode = 'history_source_unavailable';
+      } finally {
+        if (schedule && attempt) {
+          try { await schedule.finish(attempt, historyErrorCode); }
+          catch { historyErrorCode ??= 'history_write_failed'; }
+        }
       }
     }
     if (deps.writeHealth) {
       try {
         const background = deps.backgroundReady ? await withTimeout((signal) => deps.backgroundReady!(signal), timeoutMs, 'backgroundReady') : false;
         const providerWarningCount = successfulSnapshots.filter((snapshot) => Boolean(snapshot.errorSummary)).length;
-        const healthSyncState: DeviceHealthSnapshot['sync'] = failedProviders.length > 0
-          ? (providerSuccessCount > 0 ? 'warning' : 'error')
-          : 'ready';
+        const healthSyncState: DeviceHealthSnapshot['sync'] = providerReadyCount === 0 ? 'error'
+          : failedProviders.length > 0 || limitsErrorCode || historyErrorCode ? 'warning' : 'ready';
         const health: DeviceHealthSnapshot = {
           schemaVersion: 1,
           userId: auth.uid,
           deviceId,
           updatedAt: syncedAt,
-          engine: 'ready',
+          engine: !sourceVersion ? (limitsErrorCode === 'engine_missing' ? 'missing' : 'error') : 'ready',
           background: background ? 'ready' : 'missing',
           sync: healthSyncState,
-          providerReadyCount: providerSuccessCount - providerWarningCount,
+          providerReadyCount,
           providerWarningCount,
         };
         await withTimeout((signal) => deps.writeHealth!(auth, health, signal), timeoutMs, 'writeHealth');
@@ -316,9 +413,11 @@ export async function runSyncWithDependencies(deps: SyncDependencies): Promise<S
     return {
       providerCount: providerSuccessCount,
       historyProviderCount,
+      writtenProviderCount,
       syncedAt,
       ...(hasProviderFailures ? { providerErrorCode: 'provider_write_failed' as const, failedProviders } : {}),
       ...(hasProviderFailures && providerSuccessCount > 0 ? { partialFailure: true } : {}),
+      ...(limitsErrorCode ? { limitsErrorCode, partialFailure: true } : {}),
       ...(historyErrorCode ? { historyErrorCode } : {}),
       ...(pushErrorCode ? { pushErrorCode } : {}),
       ...(resetCommandErrorCode ? { resetCommandErrorCode } : {}),
@@ -372,26 +471,64 @@ function statusPath(): string {
 
 async function writeLastSync(result: SyncResult): Promise<void> {
   const file = statusPath();
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  await writeFile(file, `${JSON.stringify(result)}\n`, { encoding: 'utf8', mode: 0o600 });
+  await writeSyncState(file, result);
+}
+
+export function nativeHistoryScope(backendId: string, userId: string, deviceId: string): string {
+  return createHash('sha256').update(JSON.stringify(['native-history-v1', backendId, userId, deviceId])).digest('hex');
+}
+
+export function isNativeHistoryAuthorized(scope: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^[a-f0-9]{64}$/.test(scope) && env.AI_USAGE_NATIVE_HISTORY_SCOPE === scope;
 }
 
 export async function runSync(
   config: AgentAuthConfig,
   store: CredentialStore = new MacOSKeychainCredentialStore(),
 ): Promise<SyncResult> {
+  return withCompanionSyncLock(() => runConfiguredSync(config, store));
+}
+
+async function runConfiguredSync(config: AgentAuthConfig, store: CredentialStore): Promise<SyncResult> {
+  const backendId = config.firebase.projectId;
+  const transport = createFirestoreQuotaTransport(backendId);
   const result = await runSyncWithDependencies({
     now: () => new Date(),
     getDeviceId: () => getOrCreateDeviceId(),
     getAuthContext: () => createAuthenticatedFirebaseContext(config, store),
-    fetchLimits: () => readPreferredLimits(),
-    fetchPreferences: (auth, signal) => readProviderPreferencesRest(config.firebase.projectId, auth.idToken, auth.uid, fetch, signal),
-    writeSnapshot: (auth, snapshot, signal) => writeUsageSnapshotRest(config.firebase.projectId, auth.idToken, snapshot, fetch, signal),
-    fetchHistory: (_signal, devId) => readLegacyUsageHistory(fetch, undefined, devId),
-    readHistory: (auth, providerId, deviceId, signal) => readUsageHistoryRest(config.firebase.projectId, auth.idToken, auth.uid, deviceId, providerId, fetch, signal),
-    writeHistory: (auth, snapshot, signal) => writeUsageHistoryRest(config.firebase.projectId, auth.idToken, snapshot, fetch, signal),
+    fetchLimits: (signal) => readPreferredLimits(undefined, signal),
+    fetchAgyStatusLine: (auth, deviceId, syncedAt, signal) => readAgyStatusLineQuota({
+      userId: auth.uid,
+      deviceId,
+      syncedAt,
+      ...(signal ? { signal } : {}),
+    }),
+    fetchPreferences: (auth, signal) => readProviderPreferencesRest(backendId, auth.idToken, auth.uid, transport, signal),
+    writeSnapshot: createQuotaSnapshotWriter(backendId, { fetch: transport }),
+    historySchedule: (userId, deviceId) => createHistorySchedule({ backendId, userId, deviceId }),
+    fetchHistory: async (signal, deviceId, sourceVersion, userId, enabled) => {
+      if (!deviceId || !userId) throw new Error('history_identity_missing');
+      if (sourceVersion === 'openusage.limits.v1') {
+        try {
+          const legacy = await readLegacyUsageHistory((input, init) => {
+            if (!signal) return fetch(input, init);
+            const combined = init?.signal ? AbortSignal.any([init.signal, signal]) : signal;
+            return fetch(input, { ...init, signal: combined });
+          }, undefined, deviceId);
+          if (legacy.length > 0) return legacy;
+        } catch {
+          signal?.throwIfAborted();
+        }
+      }
+      const scope = nativeHistoryScope(backendId, userId, deviceId);
+      if (!isNativeHistoryAuthorized(scope)) throw new Error('native_history_scope_unconfirmed');
+      const cacheDir = path.join(os.homedir(), '.config', '94ai-usage-dashboard', 'history-cache', scope);
+      return readLocalUsageHistory({ collectorDeviceId: deviceId, cacheDir, ...(enabled ? { providerIds: enabled } : {}), ...(signal ? { signal } : {}) });
+    },
+    readHistory: (auth, providerId, deviceId, signal) => readUsageHistoryRest(backendId, auth.idToken, auth.uid, deviceId, providerId, transport, signal),
+    writeHistory: (auth, snapshot, signal) => writeUsageHistoryRest(backendId, auth.idToken, snapshot, transport, signal),
     backgroundReady: () => backgroundSyncInstalled(),
-    writeHealth: (auth, snapshot, signal) => writeDeviceHealthRest(config.firebase.projectId, auth.idToken, snapshot, fetch, signal),
+    writeHealth: (auth, snapshot, signal) => writeDeviceHealthRest(backendId, auth.idToken, snapshot, transport, signal),
     syncPushNotifications: async (auth, deviceId, snapshots, preferences, signal) => {
       const pushRes = await runPushNotificationSync({
         backendId: config.firebase.projectId,
@@ -401,6 +538,7 @@ export async function runSync(
         idToken: auth.idToken,
         snapshots,
         preferences,
+        firestoreFetch: transport,
         ...(signal ? {signal} : {}),
       });
       if (pushRes.status === 'keys_failed') {

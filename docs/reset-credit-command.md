@@ -1,6 +1,6 @@
 # Codex 重置券核心指令規範 (Reset Credit Command Specification — R1/R2)
 
-本文檔記錄 `94AiUsageDashboard` v0.1.4（開發中，最新正式公開 Release 維持為 v0.1.3）針對 Issue #30 R1 與 R2 階段所建立的安全 Reset Credit 核心架構、配對傳輸契約、R3 獨立安全閘門、裝置級未決互鎖與本機執行防護邊界。
+本文檔記錄 `94AiUsageDashboard` v0.1.5 正式公開版所包含的安全 Reset Credit 核心架構、配對傳輸契約、R3 獨立安全閘門、裝置級未決互鎖與本機執行防護邊界。
 
 ---
 

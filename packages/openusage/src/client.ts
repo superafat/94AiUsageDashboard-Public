@@ -1,6 +1,7 @@
 export interface OpenUsageClientOptions {
   baseUrl?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:6736';
@@ -23,7 +24,7 @@ export async function fetchOpenUsageLimits(options: OpenUsageClientOptions = {})
       // Only the admitted limits endpoint may supply quota; never follow Location.
       redirect: 'manual',
       headers: { accept: 'application/json' },
-      signal: controller.signal,
+      signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
     });
     if (!response.ok) throw new Error(`OpenUsage request failed with HTTP ${response.status}`);
     return await response.json();

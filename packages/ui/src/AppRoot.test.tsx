@@ -146,6 +146,18 @@ describe('App', () => {
     expect(screen.getByText(/部分來源資料較舊/)).toBeInTheDocument();
   });
 
+  it('does not raise the stale alert for legacy sources superseded by a live account-scoped source', () => {
+    const fake = fakeServices();
+    render(<AppRoot services={fake.services} />);
+    fake.auth({ uid: 'alice' });
+    // `base` is fresh at the fake clock (2026-09-05T10:00:10Z).
+    const live = { ...base, providerId: 'codex.ou2.' + 'a'.repeat(32), stale: false };
+    const stopped = { ...base, deviceId: 'old-mac', stale: false, fetchedAt: '2026-08-01T09:00:00.000Z', syncedAt: '2026-08-01T09:00:05.000Z', expiresAt: '2026-08-01T09:05:00.000Z' };
+    fake.usage([live, stopped]);
+    expect(screen.queryByText(/部分來源資料較舊/)).not.toBeInTheDocument();
+    expect(screen.getByText('已停止更新的舊版來源（1）')).toBeInTheDocument();
+  });
+
   it('marks data stale when the Mac has not completed a sync within the heartbeat window', () => {
     const fake = fakeServices();
     render(<AppRoot services={fake.services} />);
@@ -156,7 +168,7 @@ describe('App', () => {
       syncedAt: '2000-01-01T00:00:00.000Z',
       expiresAt: '2099-01-01T00:00:00.000Z',
     }]);
-    expect(screen.getByText(/部分來源資料較舊/)).toBeInTheDocument();
+    expect(screen.getByText(/Mac 同步可能已中斷/)).toBeInTheDocument();
   });
 
   it('shows read errors without creating mutation controls', () => {
@@ -164,7 +176,8 @@ describe('App', () => {
     render(<AppRoot services={fake.services} />);
     fake.auth({ uid: 'alice' });
     fake.fail('permission denied');
-    expect(screen.getByText(/permission denied/)).toBeInTheDocument();
+    expect(screen.getByText('額度暫時無法讀取')).toBeInTheDocument();
+    expect(screen.queryByText(/permission denied/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^(使用|兌換|立即重置|確認使用)$/ })).not.toBeInTheDocument();
   });
 
@@ -258,7 +271,7 @@ describe('App', () => {
     fake.auth({ uid: 'alice' });
     fake.usage([base]);
     const claude = screen.getByRole('region', { name: 'Claude Code 尚未連接' });
-    expect(claude).toHaveTextContent('啟用對應來源並確認登入');
+    expect(claude).toHaveTextContent('若剛更新 OpenUsage，可能需要重新連接帳號');
     expect(claude).not.toHaveTextContent('0%');
     expect(claude).not.toHaveTextContent('100%');
   });

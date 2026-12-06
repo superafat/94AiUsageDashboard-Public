@@ -1,11 +1,17 @@
+import { createHash } from 'node:crypto';
 import {
   classifyDiagnostic,
   isSnapshotStale,
+  isKnownProviderFamily,
+  isSafeScalarIdentifier,
+  isSafeUnit,
+  isValidIsoCalendarDate,
   parseUsageResource,
   parseUsageSnapshot,
   type UsageResource,
   type UsageSnapshot,
 } from '@94ai/core';
+import { isLimitsEnvelope } from './engine';
 
 interface NormalizeContext {
   userId: string;
@@ -76,37 +82,68 @@ function providerErrors(input: unknown): Map<string, string> {
   return result;
 }
 
+function v2ProviderId(account: string, ctx: NormalizeContext): string | undefined {
+  const family = /^([a-z][a-z0-9-]{0,23})@[a-f0-9]{8,64}$/.exec(account)?.[1];
+  if (!family || !(isKnownProviderFamily(family) || family === 'amp' || family === 'muse')) return undefined;
+  // The upstream ID is opaque and local. It does not establish cross-device or pool identity.
+  const digest = createHash('sha256')
+    .update(JSON.stringify(['openusage-account-v2', ctx.userId, ctx.deviceId, account]))
+    .digest('hex').slice(0, 32);
+  return `${family}.ou2.${digest}`;
+}
+
+function isConsistentV2Resource(resource: UsageResource): boolean {
+  if (resource.kind !== 'consumption') return true;
+  const { used, remaining, limit } = resource;
+  if (used === undefined && remaining === undefined) return false;
+  if (limit === undefined) return true;
+  const tolerance = 1e-4; // Same rounding tolerance as the read-only quota projection.
+  return (used === undefined || used <= limit + tolerance)
+    && (remaining === undefined || remaining <= limit + tolerance)
+    && (used === undefined || remaining === undefined || Math.abs(used + remaining - limit) <= tolerance);
+}
+
 export function normalizeOpenUsageLimits(input: unknown, ctx: NormalizeContext): UsageSnapshot[] {
-  if (!isRecord(input) || input.schema !== 'openusage.limits.v1' || !isRecord(input.providers)) {
+  if (!isLimitsEnvelope(input)) {
     throw new Error('invalid OpenUsage limits envelope');
   }
 
-  const errors = providerErrors(input.errors);
+  const accountScoped = input.schema === 'openusage.limits.v2';
+  const errors = accountScoped ? new Map<string, string>() : providerErrors(input.errors);
   const snapshots: UsageSnapshot[] = [];
   const effectiveNow = ctx.now !== undefined
     ? (typeof ctx.now === 'number' ? ctx.now : ctx.now.getTime())
     : Date.parse(ctx.syncedAt);
 
-  for (const [providerId, rawProvider] of Object.entries(input.providers)) {
+  for (const [sourceId, rawProvider] of Object.entries(input.providers)) {
+    const providerId = accountScoped ? v2ProviderId(sourceId, ctx) : sourceId;
+    if (!providerId || (!accountScoped && /\.ou2\.[0-9a-f]{32}$/i.test(providerId))) continue;
     if (!isRecord(rawProvider) || !isRecord(rawProvider.resources)) continue;
     if (typeof rawProvider.fetchedAt !== 'string' || typeof rawProvider.expiresAt !== 'string') continue;
 
-    const resources: Record<string, UsageResource> = {};
+    if (accountScoped && (!isValidIsoCalendarDate(rawProvider.fetchedAt)
+      || !isValidIsoCalendarDate(rawProvider.expiresAt)
+      || (rawProvider.stale !== undefined && typeof rawProvider.stale !== 'boolean'))) continue;
+
+    const resources: Record<string, UsageResource> = Object.create(null) as Record<string, UsageResource>;
     for (const [key, rawResource] of Object.entries(rawProvider.resources)) {
       const resource = normalizeResource(rawResource);
-      if (resource) {
+      if (resource && Object.keys(resources).length < 64
+        && !Object.hasOwn(Object.prototype, key)
+        && (!accountScoped || (isSafeScalarIdentifier(key) && isSafeUnit(resource.unit) && isConsistentV2Resource(resource)))) {
         try { resources[key] = parseUsageResource(resource, key); }
         catch { /* Unknown or invalid fields must not break healthy quota resources. */ }
       }
     }
 
+    if (accountScoped && Object.keys(resources).length === 0) continue;
     const errorSummary = errors.get(providerId);
     const preliminarySnapshot: UsageSnapshot = {
       schemaVersion: 1,
       userId: ctx.userId,
       deviceId: ctx.deviceId,
       providerId,
-      ...(typeof rawProvider.plan === 'string' ? { plan: rawProvider.plan } : {}),
+      ...(!accountScoped && typeof rawProvider.plan === 'string' ? { plan: rawProvider.plan } : {}),
       fetchedAt: rawProvider.fetchedAt,
       syncedAt: ctx.syncedAt,
       expiresAt: rawProvider.expiresAt,

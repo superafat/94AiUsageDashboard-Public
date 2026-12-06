@@ -11,7 +11,7 @@ describe('public-ready support screens', () => {
     const navigate = vi.fn<(location: AppLocation) => void>();
     render(<WelcomeScreen onNavigate={navigate} />);
     expect(screen.getByRole('heading', { name: /手機查看 AI 額度/ })).toBeInTheDocument();
-    expect(screen.getByText(/Provider 憑證留在 Mac/)).toBeInTheDocument();
+    expect(screen.getByText(/AI 工具憑證留在 Mac/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '開始設定' }));
     expect(navigate).toHaveBeenCalledWith({ route: 'getting-started' });
     fireEvent.click(screen.getByRole('button', { name: '先看隱私說明' }));

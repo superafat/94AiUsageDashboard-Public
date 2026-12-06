@@ -1,7 +1,7 @@
 # Dependency & Third-Party License Review
 
-**Project:** 94AiUsageDashboard (v0.1.4)
-**Date:** 2026-09-11
+**Project:** 94AiUsageDashboard v0.1.5
+**Date:** 2026-12-06
 **Status:** COMPLETE (Zero Blockers)
 **Blockers: 0**
 
@@ -75,6 +75,11 @@ Several testing and bundler tools (`@testing-library/jest-dom`, `@testing-librar
 ---
 
 ## 4. Review Findings & Blocker Assessment
+
+The v0.1.5 lockfile updates `websocket-driver` to 0.8.3 and its
+`websocket-extensions` dependency to 0.3.0 (Apache-2.0), and `ws` to 8.23.1
+(MIT). These transitive updates retain the direct dependency license inventory
+and are installed from their lockfile integrity hashes.
 
 - **Total Direct External Production Dependencies:** 9 unique packages
 - **Permissive Licenses:** 8 (7 `MIT`, 1 `Apache-2.0`)

@@ -15,6 +15,11 @@ function servicesForRuntime(): AppClientServices {
     : createWebClientServices();
 }
 
-const services = servicesForRuntime();
-createRoot(document.getElementById('root')!).render(<StrictMode><AppRoot services={services} /></StrictMode>);
+try {
+  const services = servicesForRuntime();
+  createRoot(document.getElementById('root')!).render(<StrictMode><AppRoot services={services} /></StrictMode>);
+  window.dispatchEvent(new Event('94ai:app-started'));
+} catch {
+  window.dispatchEvent(new Event('94ai:app-startup-failed'));
+}
 registerPwaUpdates();

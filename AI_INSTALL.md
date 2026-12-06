@@ -43,6 +43,8 @@ AI 助理執行本安裝合約時，**必須無條件遵守**以下安全邊界�
 6. **嚴禁變更 Provider 登入狀態**：不得 mutate 或更動任何 Provider 的登入 session。
 
 ### 2.2 營運、計費與儲存庫邊界
+
+執行前先確認固定的正式公開版本、使用者自己的 Firebase 專案和本次授權範圍。Setup 會開啟 Google 登入、同步額度快照，並可能安裝 Mac 背景工作。先取得使用者明確同意再執行這些動作。部署規則或 Hosting 前，另行確認目標專案及該項部署的授權。僅驗收時請使用 localhost、demo emulator 與合成資料，跳過真實登入、同步和背景安裝。
 1. **嚴禁啟用計費（No Billing Enablement）**：不得替使用者啟用任何 Google Cloud / Firebase 計費（billing），亦不得引導升級至付費 Blaze 方案。
 2. **嚴禁公開儲存庫（No Repo Publication）**：嚴禁在未經專案擁有者明確許可下變更 repo visibility 或將 repo 設為 public。
 3. **嚴禁挑選授權條款（No License Selection）**：不得擅自替儲存庫新增或挑選開源授權條款（license）。

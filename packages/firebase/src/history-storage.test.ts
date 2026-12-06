@@ -24,6 +24,11 @@ describe('history Firestore storage', () => {
     expect(stored.chunks.flatMap((chunk) => chunk.daily)).toHaveLength(31);
   });
 
+  it('refuses to store the resolution-only ambiguousOverlapDates field', () => {
+    const resolved = { ...history, ambiguousOverlapDates: ['2026-09-01'] };
+    expect(() => splitHistoryForStorage(resolved)).toThrow(/unknown history field: ambiguousOverlapDates/);
+  });
+
   it('assembles the same canonical history without exposing storage chunks to the domain', () => {
     const stored = splitHistoryForStorage(history);
     expect(assembleUsageHistory(stored.summary, stored.chunks)).toEqual(history);

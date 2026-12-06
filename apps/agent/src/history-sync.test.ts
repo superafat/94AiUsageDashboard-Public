@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveCanonicalHistorySnapshots, summarizeHistory, type UsageHistorySnapshot } from '@94ai/core';
+import { resolveCanonicalHistorySnapshots, shiftDateKey, summarizeHistory, type UsageHistorySnapshot } from '@94ai/core';
 import { normalizeLegacyUsageHistory, type ProviderHistoryInput } from '@94ai/openusage';
 import { buildHistorySnapshot, mergeHistory, resolveSourceId } from './history-sync';
 
@@ -21,6 +21,19 @@ const incoming: ProviderHistoryInput = {
     { date: '2026-09-06', tokens: 200, estimatedCostUsd: 2.5, finalized: false },
   ],
 };
+
+describe('history writer never emits resolution-only fields', () => {
+  it('buildHistorySnapshot and mergeHistory output never contain ambiguousOverlapDates', () => {
+    const tainted = { ...incoming, ambiguousOverlapDates: ['2026-09-05'] } as ProviderHistoryInput;
+    const next = buildHistorySnapshot(tainted, { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-06T10:00:00.000Z' });
+    expect('ambiguousOverlapDates' in next).toBe(false);
+    expect('ambiguousOverlapDates' in mergeHistory(previous, next)).toBe(false);
+    // A canonical (resolved) snapshot that lost dates carries the field only in memory.
+    const otherMac = { ...next, deviceId: 'device-2', sourceRevision: 'local-codex-v1' };
+    const resolved = resolveCanonicalHistorySnapshots([next, otherMac], { now: new Date('2026-09-06T12:00:00.000Z') });
+    expect(resolved.some((item) => item.ambiguousOverlapDates !== undefined)).toBe(true);
+  });
+});
 
 describe('history sync merge', () => {
   it('drops stale daily cost when incoming tokens change without fresh cost on finalized or current day', () => {
@@ -318,6 +331,7 @@ describe('history sync merge', () => {
     it('summarizes all merged prior-only and incoming rows instead of trusting incoming last30Days.tokens', () => {
       const prior: UsageHistorySnapshot = {
         schemaVersion: 1, userId: 'alice', deviceId: 'device-1', providerId: 'codex',
+        sourceScope: 'device-local', sourceId: 'codex:device-local:device-1',
         syncedAt: '2026-09-05T12:00:00.000Z', currency: 'USD', periods: {},
         daily: [
           { date: '2026-08-20', tokens: 100_000, estimatedCostUsd: 1, finalized: true },
@@ -553,12 +567,362 @@ describe('history sync merge', () => {
       const stored2: UsageHistorySnapshot = JSON.parse(JSON.stringify(snap2));
 
       const canonical = resolveCanonicalHistorySnapshots([stored1, stored2], { now });
-      expect(canonical.length).toBeGreaterThanOrEqual(1);
+      expect(canonical).toHaveLength(2);
       for (const item of canonical) {
-        expect(item.hasConflict).toBe(true);
-        expect(item.uncertainCoverage).toBe(true);
+        // Date-level resolution: the shared date is excluded from both cohorts, nothing is flagged as a whole.
+        expect(item.hasConflict).toBeUndefined();
+        expect(item.uncertainCoverage).toBeUndefined();
         expect(item.conflictReason).toBe('ambiguous_overlap');
+        expect(item.ambiguousOverlapDates).toEqual(['2026-09-23']);
+        expect(item.daily).toEqual([]);
       }
+      expect(canonical.reduce((sum, item) => sum + summarizeHistory(item, '7d', now).tokens, 0)).toBe(0);
     });
+  });
+});
+
+describe('native history cutover', () => {
+  const context = { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-06T10:00:00.000Z' };
+  const native = buildHistorySnapshot({
+    ...incoming, sourceId: 'codex:local-usage:device-1', sourceRevision: 'local-codex-v1', sourceScope: 'device-local',
+  }, context);
+
+  it('preserves legacy dates through every incremental scan and rebuilds periods from retained rows', () => {
+    const legacy = { ...previous, sourceScope: 'device-local' as const };
+    const migrated = mergeHistory(legacy, native);
+    // Legacy values stay as synced; the native 120 that disagrees with the settled legacy 100 is recorded, not applied.
+    expect(migrated.daily.slice(0, 2)).toEqual([previous.daily[0], {
+      ...previous.daily[1], completeness: 'conflict', completenessReason: 'legacy_native_mismatch',
+      conflict: { nativeTokens: 120, nativeSourceRevision: 'local-codex-v1' },
+    }]);
+    expect(migrated.periods.yesterday?.tokens).toBe(100);
+    const repeated = mergeHistory(migrated, native);
+    expect(repeated.daily).toEqual(migrated.daily);
+    expect(mergeHistory(repeated, buildHistorySnapshot(incoming, context))).toEqual(repeated);
+  });
+
+  it.each([
+    ['combined scope', { sourceScope: 'combined' as const }],
+    ['unknown scope', { sourceScope: 'unknown' as const }],
+    ['declared coverage', { sourceScope: 'device-local' as const, coveredDeviceIds: ['device-1', 'device-2'] }],
+    ['a conflict flag', { sourceScope: 'device-local' as const, hasConflict: true, conflictReason: 'payload_mismatch' }],
+    ['uncertain coverage', { sourceScope: 'device-local' as const, uncertainCoverage: true }],
+  ])('starts native history over a legacy document with %s, keeping its days carried and uncounted', (_label, legacyShape) => {
+    const legacy: UsageHistorySnapshot = { ...previous, ...legacyShape };
+    const migrated = mergeHistory(legacy, native);
+    expect(migrated.daily).toEqual([
+      expect.objectContaining({ ...previous.daily[0], completeness: 'unverified', completenessReason: 'source_changed' }),
+      // A native row for a carried date becomes that date's counted value.
+      { date: '2026-09-05', tokens: 120, finalized: true },
+      { date: '2026-09-06', tokens: 200, estimatedCostUsd: 2.5, finalized: false },
+    ]);
+    expect(migrated).toMatchObject({ sourceScope: 'device-local', sourceId: 'codex:local-usage:device-1', sourceRevision: 'local-codex-v1' });
+    expect(migrated.coveredDeviceIds).toBeUndefined();
+    expect(migrated.hasConflict).toBeUndefined();
+    expect(migrated.uncertainCoverage).toBeUndefined();
+  });
+
+  it('starts native Antigravity history beside an OpenUsage v1 "Across your Macs" document without counting it', () => {
+    const combined: UsageHistorySnapshot = {
+      ...previous, providerId: 'antigravity', sourceScope: 'combined', sourceId: 'antigravity:combined',
+      sourceRevision: '2026-09-05T09:00:00.000Z',
+    };
+    const agy = buildHistorySnapshot({
+      providerId: 'antigravity', periods: {}, sourceScope: 'device-local', sourceId: 'antigravity:local-usage:device-1',
+      sourceRevision: 'local-antigravity-v1',
+      daily: [{ date: '2026-09-05', tokens: 70, finalized: true }, { date: '2026-09-06', tokens: 30, finalized: false }],
+    }, context);
+    const migrated = mergeHistory(combined, agy);
+    expect(migrated).toMatchObject({ providerId: 'antigravity', sourceScope: 'device-local', sourceRevision: 'local-antigravity-v1' });
+    expect(migrated.daily).toEqual([
+      expect.objectContaining({ ...previous.daily[0], completeness: 'unverified', completenessReason: 'source_changed' }),
+      { date: '2026-09-05', tokens: 70, finalized: true },
+      { date: '2026-09-06', tokens: 30, finalized: false },
+    ]);
+    // The carried combined day is evidence only: totals come from this Mac's native rows.
+    expect(summarizeHistory(migrated, '30d', new Date('2026-09-06T12:00:00.000Z')).tokens).toBe(100);
+    expect(mergeHistory(migrated, agy)).toEqual(migrated);
+    // As a native source, a later scan that could not read 09-05 downgrades that settled day instead of keeping it final.
+    const rescan = mergeHistory(migrated, { ...agy, daily: [{ date: '2026-09-06', tokens: 30, finalized: false }] }, undefined,
+      { incompleteRanges: [{ from: '2026-09-05', to: '2026-09-05', reason: 'source_incomplete' }] });
+    expect(rescan.daily.find((row) => row.date === '2026-09-05' && !row.carriedFrom))
+      .toMatchObject({ tokens: 70, finalized: false, completeness: 'unverified' });
+  });
+
+  it('retains confirmed dates and cutover through partial then complete native observations', () => {
+    const legacy = { ...previous, sourceScope: 'device-local' as const };
+    const migrated = mergeHistory(legacy, native);
+    const partial = mergeHistory(migrated, { ...native, sourceRevision: 'local-codex-v1-partial',
+      syncedAt: '2026-09-08T10:00:00.000Z',
+      daily: [{ date: '2026-09-06', tokens: 250, finalized: false },
+        { date: '2026-09-07', tokens: 5, finalized: false }],
+    });
+    expect(partial.sourceId).toBe(migrated.sourceId);
+    expect(partial.daily.slice(0, 2)).toEqual(migrated.daily.slice(0, 2));
+    // The partial scan cannot replace the stored 09-06 value, but the day is now labelled partial.
+    expect(partial.daily[2]).toEqual({ ...migrated.daily[2], completeness: 'partial', completenessReason: 'source_incomplete' });
+    expect(partial.daily.at(-1)).toMatchObject({ date: '2026-09-07', tokens: 5, finalized: false });
+    const completed = mergeHistory(partial, { ...native, syncedAt: '2026-09-08T10:00:00.000Z',
+      daily: [{ date: '2026-09-06', tokens: 200, estimatedCostUsd: 2.5, finalized: true },
+        { date: '2026-09-07', tokens: 50, finalized: true }],
+    });
+    expect(completed.sourceId).toBe(migrated.sourceId);
+    expect(completed.sourceRevision).toBe('local-codex-v1');
+    expect(completed.daily.slice(0, 2)).toEqual(migrated.daily.slice(0, 2));
+    expect(completed.daily[2]).toEqual({ date: '2026-09-06', tokens: 200, estimatedCostUsd: 2.5, finalized: true });
+    expect(completed.daily.at(-1)).toMatchObject({ date: '2026-09-07', tokens: 50, finalized: true });
+  });
+
+  describe('date-level completeness', () => {
+    const legacyOpenDay: UsageHistorySnapshot = {
+      ...previous, sourceScope: 'device-local', sourceRevision: 'openusage-legacy', syncedAt: '2026-09-05T10:00:00.000Z',
+      daily: [
+        { date: '2026-09-04', tokens: 50, estimatedCostUsd: 0.5, finalized: true },
+        { date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: false },
+      ],
+    };
+    const nativeAt = (syncedAt: string, daily: UsageHistorySnapshot['daily']) => buildHistorySnapshot({
+      providerId: 'codex', periods: {}, daily,
+      sourceId: 'codex:local-usage:device-1', sourceRevision: 'local-codex-v1', sourceScope: 'device-local',
+    }, { ...context, syncedAt });
+
+    it('writes proven-complete days normally and keeps a partial day explicitly partial', () => {
+      const merged = mergeHistory(legacyOpenDay, nativeAt('2026-09-08T04:00:00.000Z', [
+        // A complete native count that agrees with the unsettled legacy value settles that day.
+        { date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: true },
+        { date: '2026-09-06', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+        { date: '2026-09-07', tokens: 70, estimatedCostUsd: 0.7, finalized: true },
+      ]));
+      // One partial day must not hold the whole provider back: the snapshot stays writable.
+      expect(merged.sourceRevision).toBe('local-codex-v1');
+      expect(merged.daily).toEqual([
+        legacyOpenDay.daily[0],
+        { date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: true },
+        { date: '2026-09-06', tokens: 30, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+        { date: '2026-09-07', tokens: 70, estimatedCostUsd: 0.7, finalized: true },
+      ]);
+      // A later complete observation settles the partial day and clears the marker.
+      const settled = mergeHistory(merged, nativeAt('2026-09-09T04:00:00.000Z', [
+        { date: '2026-09-06', tokens: 45, estimatedCostUsd: 0.45, finalized: true },
+      ]));
+      expect(settled.daily.find((item) => item.date === '2026-09-06')).toEqual({ date: '2026-09-06', tokens: 45, estimatedCostUsd: 0.45, finalized: true });
+    });
+
+    it('keeps an unverifiable legacy day untouched with a reason, never zero-filled and never finalized by elapsed time', () => {
+      let stored = legacyOpenDay;
+      const days = ['06', '07', '08', '09', '10', '11', '12', '13', '14', '15'];
+      for (const [index, day] of days.entries()) {
+        const merged = mergeHistory(stored, nativeAt(`2026-09-${day}T04:00:00.000Z`,
+          days.slice(0, index + 1).map((seen) => ({ date: `2026-09-${seen}`, tokens: 10, finalized: seen !== day }))));
+        expect(merged.sourceRevision).toBe('local-codex-v1');
+        stored = merged;
+      }
+      // Ten days later the native collector still never observed 09-05: the legacy value and cost stay as synced.
+      expect(stored.daily.find((item) => item.date === '2026-09-05')).toEqual({
+        date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: false,
+        completeness: 'unverified', completenessReason: 'native_not_observed',
+      });
+      expect(stored.daily[0]).toEqual(legacyOpenDay.daily[0]);
+      // Dates that no source reported are absent, not invented as zero.
+      expect(stored.daily.map((item) => item.date)).toEqual(['2026-09-04', '2026-09-05', '2026-09-06', '2026-09-07',
+        '2026-09-08', '2026-09-09', '2026-09-10', '2026-09-11', '2026-09-12', '2026-09-13', '2026-09-14', '2026-09-15']);
+      expect(stored.daily.some((item) => item.tokens === 0)).toBe(false);
+    });
+
+    it('records a legacy/native mismatch as an unresolved conflict and keeps the synced cloud value', () => {
+      // Native settles the legacy open day with a smaller count: neither number is proven, keep the cloud value.
+      const smaller = mergeHistory(legacyOpenDay, nativeAt('2026-09-06T04:00:00.000Z', [
+        { date: '2026-09-05', tokens: 90, estimatedCostUsd: 0.9, finalized: true },
+        { date: '2026-09-06', tokens: 10, finalized: false },
+      ]));
+      expect(smaller.sourceRevision).toBe('local-codex-v1');
+      expect(smaller.daily.find((item) => item.date === '2026-09-05')).toEqual({
+        date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: false,
+        completeness: 'conflict', completenessReason: 'legacy_native_mismatch',
+        conflict: {
+          cloudSourceRevision: 'openusage-legacy',
+          nativeTokens: 90, nativeEstimatedCostUsd: 0.9, nativeSourceRevision: 'local-codex-v1',
+        },
+      });
+      // A larger native count is not adopted either: being larger does not make it correct.
+      const larger = mergeHistory(legacyOpenDay, nativeAt('2026-09-06T04:00:00.000Z', [
+        { date: '2026-09-05', tokens: 140, estimatedCostUsd: 1.4, finalized: true },
+      ]));
+      expect(larger.daily.find((item) => item.date === '2026-09-05')).toEqual({
+        date: '2026-09-05', tokens: 100, estimatedCostUsd: 1, finalized: false,
+        completeness: 'conflict', completenessReason: 'legacy_native_mismatch',
+        conflict: {
+          cloudSourceRevision: 'openusage-legacy',
+          nativeTokens: 140, nativeEstimatedCostUsd: 1.4, nativeSourceRevision: 'local-codex-v1',
+        },
+      });
+      // A settled legacy day that a complete native scan disagrees with is a conflict too, not a silent skip.
+      const settledMismatch = mergeHistory(legacyOpenDay, nativeAt('2026-09-06T04:00:00.000Z', [
+        { date: '2026-09-04', tokens: 80, finalized: true },
+      ]));
+      expect(settledMismatch.daily[0]).toEqual({
+        date: '2026-09-04', tokens: 50, estimatedCostUsd: 0.5, finalized: true,
+        completeness: 'conflict', completenessReason: 'legacy_native_mismatch',
+        conflict: { cloudSourceRevision: 'openusage-legacy', nativeTokens: 80, nativeSourceRevision: 'local-codex-v1' },
+      });
+      // Re-observing the same disagreement is stable and keeps the original cloud provenance.
+      const repeated = mergeHistory(smaller, nativeAt('2026-09-07T04:00:00.000Z', [
+        { date: '2026-09-05', tokens: 90, estimatedCostUsd: 0.9, finalized: true },
+      ]));
+      expect(repeated.daily.find((item) => item.date === '2026-09-05')).toEqual(smaller.daily.find((item) => item.date === '2026-09-05'));
+    });
+  });
+
+  it('does not let a bounded rescan replace a proven larger daily total', () => {
+    const smaller = { ...native, daily: [{ date: '2026-09-06', tokens: 1, finalized: false }] };
+    expect(mergeHistory(native, smaller).daily).toEqual(native.daily);
+  });
+});
+
+describe('history source transitions (ported from #88)', () => {
+  // A row kept across a source change stays in the document but is not counted for the new source.
+  const carried = (row: UsageHistorySnapshot['daily'][number]) => ({ ...row, completeness: 'unverified', completenessReason: 'source_changed', carriedFrom: expect.stringMatching(/^[a-f0-9]{32}$/) });
+
+  it('does not relabel combined history as local or double-count another Mac', () => {
+    const old: UsageHistorySnapshot = { ...previous, sourceScope: 'combined', sourceId: 'codex:combined', coveredDeviceIds: ['device-1', 'device-2'] };
+    const next: UsageHistorySnapshot = { ...previous, syncedAt: '2026-09-06T10:00:00.000Z', sourceScope: 'device-local', sourceId: 'codex:device-local:device-1', daily: [{ date: '2026-09-06', tokens: 5, finalized: false }] };
+    const merged = mergeHistory(old, next);
+    expect(merged.daily).toEqual([...old.daily.map(carried), ...next.daily]);
+    expect(merged.coveredDeviceIds).toBeUndefined();
+    const other: UsageHistorySnapshot = { ...next, deviceId: 'device-2', sourceId: 'codex:device-local:device-2', daily: [{ date: '2026-09-05', tokens: 60, finalized: true }] };
+    const canonical = resolveCanonicalHistorySnapshots([merged, other], { now: new Date(next.syncedAt) });
+    expect(canonical.flatMap((item) => item.daily).reduce((sum, day) => sum + day.tokens, 0)).toBe(65);
+  });
+
+  it.each(['sourceId', 'sourceScope', 'coveredDeviceIds'] as const)('keeps old rows uncounted when %s is removed', (key) => {
+    const old: UsageHistorySnapshot = { ...previous, sourceId: 'source-a', sourceScope: 'combined', coveredDeviceIds: ['device-1'] };
+    const next = { ...old, daily: [] };
+    delete next[key];
+    const merged = mergeHistory(old, next);
+    expect(merged.daily).toEqual(old.daily.map(carried));
+    expect(merged[key]).toBeUndefined();
+  });
+
+  it('preserves accumulated days when only source revision advances', () => {
+    const next = { ...previous, sourceRevision: 'revision-2', daily: [] };
+    expect(mergeHistory({ ...previous, sourceRevision: 'revision-1' }, next).daily).toEqual(previous.daily);
+  });
+
+  it('does not merge distinct coverage arrays with colliding comma-joined identities', () => {
+    const old: UsageHistorySnapshot = { ...previous, sourceScope: 'combined', coveredDeviceIds: ['mac-a,mac-b', 'mac-c'] };
+    const next: UsageHistorySnapshot = { ...old, coveredDeviceIds: ['mac-a', 'mac-b,mac-c'], daily: [] };
+    expect(mergeHistory(old, next).daily).toEqual(old.daily.map(carried));
+  });
+
+  it('never drops synced days when the legacy source switches between one Mac and across Macs, and restores them on switch back', () => {
+    const day = (offset: number) => shiftDateKey('2026-09-05', -offset);
+    const rows = (count: number, tokens: number) => Array.from({ length: count }, (_, index) => ({ date: day(count - 1 - index), tokens, finalized: index < count - 1 }));
+    const local: UsageHistorySnapshot = { ...previous, sourceScope: 'device-local', sourceId: 'codex:device-local:device-1', sourceRevision: 'r1',
+      syncedAt: '2026-09-05T11:00:00.000Z', periods: {}, daily: rows(90, 10).map((row) => ({ ...row, finalized: true })) };
+    const across: UsageHistorySnapshot = { ...local, sourceScope: 'combined', sourceId: 'codex:combined', coveredDeviceIds: ['device-1', 'device-2'],
+      sourceRevision: 'r2', syncedAt: '2026-09-05T12:00:00.000Z', daily: rows(30, 25) };
+    const now = new Date('2026-09-05T12:30:00.000Z');
+    const switched = mergeHistory(local, across);
+    expect(switched.daily).toHaveLength(90);
+    expect(switched.daily.slice(0, 60)).toEqual(local.daily.slice(0, 60).map(carried));
+    expect(switched.daily.slice(60)).toEqual(across.daily);
+    expect(switched).toMatchObject({ sourceScope: 'combined', sourceId: 'codex:combined', coveredDeviceIds: ['device-1', 'device-2'] });
+    // Days the new source does not report are kept but not counted as across-Macs usage.
+    expect(summarizeHistory(switched, '90d', now).tokens).toBe(30 * 25);
+    // A later sync of the same new source keeps the carried rows untouched.
+    expect(mergeHistory(switched, { ...across, sourceRevision: 'r3', syncedAt: '2026-09-05T12:10:00.000Z' }).daily).toEqual(switched.daily);
+
+    const back: UsageHistorySnapshot = { ...local, sourceRevision: 'r4', syncedAt: '2026-09-05T13:00:00.000Z', daily: rows(30, 11) };
+    const restored = mergeHistory(switched, back);
+    expect(restored.daily.slice(0, 60)).toEqual(local.daily.slice(0, 60));
+    expect(restored.daily.slice(60)).toEqual(back.daily);
+    expect(restored.coveredDeviceIds).toBeUndefined();
+    expect(summarizeHistory(restored, '90d', now).tokens).toBe(60 * 10 + 30 * 11);
+  });
+});
+
+describe('native history completeness after the handoff', () => {
+  const context = { userId: 'alice', deviceId: 'device-1', syncedAt: '2026-09-04T10:00:00.000Z' };
+  const nativeAt = (syncedAt: string, daily: UsageHistorySnapshot['daily']) => buildHistorySnapshot({
+    providerId: 'codex', periods: {}, daily,
+    sourceId: 'codex:local-usage:device-1', sourceRevision: 'local-codex-v1', sourceScope: 'device-local',
+  }, { ...context, syncedAt });
+
+  it('starts native history on a Mac whose cloud document is OpenUsage "Across your Macs" without coverage (production shape)', () => {
+    const daysBack = (end: string, count: number) => Array.from({ length: count }, (_, index) => shiftDateKey(end, index - count + 1));
+    // Production: combined, no coveredDeviceIds, 45 days, last synced 2026-10-28.
+    const combined: UsageHistorySnapshot = {
+      ...previous, sourceScope: 'combined', sourceId: 'codex:combined', sourceRevision: '2026-10-28T09:00:00.000Z',
+      syncedAt: '2026-10-28T09:00:05.000Z', periods: { last30Days: { tokens: 45_000 } },
+      daily: daysBack('2026-10-28', 45).map((date, index) => ({ date, tokens: 1_000, finalized: index < 44 })),
+    };
+    // Native: 40 days, overlapping the combined document's last 10 days, one partial day.
+    const nativeDates = daysBack('2026-11-27', 40);
+    const nativeRows = nativeDates.map((date) => date === '2026-11-10'
+      ? { date, tokens: 30, finalized: false, completeness: 'partial' as const, completenessReason: 'source_incomplete' as const }
+      : { date, tokens: 100, finalized: true });
+    const first = mergeHistory(combined, nativeAt('2026-11-30T10:00:00.000Z', nativeRows));
+    expect(first).toMatchObject({ sourceScope: 'device-local', sourceId: 'codex:local-usage:device-1', sourceRevision: 'local-codex-v1' });
+    expect(first.coveredDeviceIds).toBeUndefined();
+    // Every combined day is still in the document: 35 carried, 10 now counted from native rows.
+    const carriedRows = first.daily.filter((day) => day.completenessReason === 'source_changed');
+    expect(carriedRows.map((day) => day.date)).toEqual(daysBack('2026-10-18', 35));
+    expect(carriedRows.every((day) => day.tokens === 1_000 && /^[a-f0-9]{32}$/.test(day.carriedFrom ?? ''))).toBe(true);
+    expect(first.daily.filter((day) => day.completenessReason !== 'source_changed')).toEqual(nativeRows);
+    expect(new Set(first.daily.map((day) => day.date)).size).toBe(first.daily.length);
+    // Only native days count; nothing from the across-Macs document is counted as this Mac's usage.
+    expect(summarizeHistory(first, '180d', new Date('2026-11-30T12:00:00.000Z')).tokens).toBe(39 * 100 + 30);
+    expect(first.periods.last30Days?.tokens).toBe(nativeRows.filter((row) => row.date >= '2026-11-01').reduce((sum, row) => sum + row.tokens, 0));
+    // The next hourly native run keeps carried rows untouched and does not throw.
+    const next = mergeHistory(first, nativeAt('2026-11-30T11:00:00.000Z', nativeRows));
+    expect(next.daily).toEqual(first.daily);
+  });
+
+  it('syncs proven-complete native days older than the legacy history', () => {
+    const legacy: UsageHistorySnapshot = { ...previous, sourceScope: 'device-local' };
+    const merged = mergeHistory(legacy, nativeAt('2026-09-06T04:00:00.000Z', [
+      { date: '2026-08-01', tokens: 30, estimatedCostUsd: 0.3, finalized: true },
+      { date: '2026-08-02', tokens: 7, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+      { date: '2026-09-04', tokens: 50, finalized: true },
+    ]));
+    expect(merged.daily.slice(0, 3)).toEqual([
+      { date: '2026-08-01', tokens: 30, estimatedCostUsd: 0.3, finalized: true },
+      { date: '2026-08-02', tokens: 7, finalized: false, completeness: 'partial', completenessReason: 'source_incomplete' },
+      legacy.daily[0],
+    ]);
+    // A later native scan of those days is reconciled, not skipped.
+    const again = mergeHistory(merged, nativeAt('2026-09-07T04:00:00.000Z', [{ date: '2026-08-02', tokens: 9, finalized: true }]));
+    expect(again.daily.find((item) => item.date === '2026-08-02')).toMatchObject({ tokens: 7, completeness: 'conflict', conflict: { nativeTokens: 9 } });
+  });
+
+  it('records native rescan disagreements as conflicts and downgrades finalized days inside a new unreadable range', () => {
+    const first = mergeHistory(undefined, nativeAt('2026-09-04T10:00:00.000Z', [
+      { date: '2026-09-01', tokens: 120, finalized: true },
+      { date: '2026-09-02', tokens: 50, finalized: true },
+      { date: '2026-09-03', tokens: 50, estimatedCostUsd: 0.5, finalized: true },
+    ]));
+    const rescan = mergeHistory(first, nativeAt('2026-09-05T10:00:00.000Z', [
+      { date: '2026-09-01', tokens: 100, finalized: true },
+      { date: '2026-09-02', tokens: 70, finalized: true },
+    ]), undefined, { incompleteRanges: [{ from: '2026-09-03', to: '2026-09-03', reason: 'source_incomplete' }] });
+    expect(rescan.daily).toEqual([
+      { date: '2026-09-01', tokens: 120, finalized: true, completeness: 'conflict', completenessReason: 'native_rescan_mismatch',
+        conflict: { cloudSourceRevision: 'local-codex-v1', nativeTokens: 100, nativeSourceRevision: 'local-codex-v1' } },
+      { date: '2026-09-02', tokens: 50, finalized: true, completeness: 'conflict', completenessReason: 'native_rescan_mismatch',
+        conflict: { cloudSourceRevision: 'local-codex-v1', nativeTokens: 70, nativeSourceRevision: 'local-codex-v1' } },
+      { date: '2026-09-03', tokens: 50, estimatedCostUsd: 0.5, finalized: false, completeness: 'unverified', completenessReason: 'source_incomplete' },
+    ]);
+    // A partial native row on a settled day downgrades it too, without replacing the synced value.
+    const partialRow = mergeHistory(first, nativeAt('2026-09-05T10:00:00.000Z', [
+      { date: '2026-09-02', tokens: 40, finalized: false, completeness: 'partial', completenessReason: 'source_coverage_unbounded' },
+    ]));
+    expect(partialRow.daily[1]).toEqual({ date: '2026-09-02', tokens: 50, finalized: false, completeness: 'unverified', completenessReason: 'source_coverage_unbounded' });
+    // Once a complete scan agrees again, the days settle and the markers clear.
+    const agreed = mergeHistory(rescan, nativeAt('2026-09-06T10:00:00.000Z', [
+      { date: '2026-09-01', tokens: 120, finalized: true },
+      { date: '2026-09-03', tokens: 50, estimatedCostUsd: 0.5, finalized: true },
+    ]));
+    expect(agreed.daily[0]).toEqual({ date: '2026-09-01', tokens: 120, finalized: true });
+    expect(agreed.daily[2]).toEqual({ date: '2026-09-03', tokens: 50, estimatedCostUsd: 0.5, finalized: true });
   });
 });

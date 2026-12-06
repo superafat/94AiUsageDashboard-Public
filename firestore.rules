@@ -42,14 +42,44 @@ service cloud.firestore {
         && (!('estimatedCostUsd' in period) || (period.estimatedCostUsd is number && period.estimatedCostUsd >= 0));
     }
 
+    // Daily rows are validated per chunk of five, under the per-document expression limit, so these
+    // checks stay lean: a required key is read directly (a missing key or a non-map denies the write)
+    // and optional keys are read with defaults.
+    function validDailyConflict(conflict) {
+      return conflict.keys().hasOnly(['nativeTokens', 'nativeEstimatedCostUsd', 'nativeSourceRevision', 'cloudSourceRevision'])
+        && conflict.nativeTokens is number && conflict.nativeTokens >= 0
+        && conflict.nativeSourceRevision.matches('^[A-Za-z0-9._:+-]{1,200}$')
+        && conflict.get('cloudSourceRevision', 'x').matches('^[A-Za-z0-9._:+-]{1,200}$')
+        && conflict.get('nativeEstimatedCostUsd', 0) is number && conflict.get('nativeEstimatedCostUsd', 0) >= 0;
+    }
+    // Optional per-day completeness; documents written before it existed remain valid.
+    // Unmarked rows short-circuit; a marked row is checked against exactly one state.
+    function validDailyCompleteness(entry) {
+      return !('completenessReason' in entry)
+        ? !('completeness' in entry) && !('conflict' in entry) && !('carriedFrom' in entry)
+        : validDailyMarker(entry, entry.completeness, entry.completenessReason);
+    }
+    function validDailyMarker(entry, state, reason) {
+      return state == 'conflict'
+        ? !('carriedFrom' in entry)
+          && reason in ['legacy_native_mismatch', 'native_rescan_mismatch', 'cloud_native_mismatch']
+          && validDailyConflict(entry.conflict)
+        : !('conflict' in entry) && (
+          (state == 'partial' && entry.finalized == false && !('carriedFrom' in entry)
+            && reason in ['source_incomplete', 'source_coverage_unbounded'])
+          || (state == 'unverified' && entry.finalized == false && !('carriedFrom' in entry)
+            && reason in ['source_incomplete', 'source_coverage_unbounded', 'native_not_observed', 'native_not_final'])
+          // A row carried across a legacy source change keeps its own settled flag and an opaque source key; it is not counted.
+          || (state == 'unverified' && reason == 'source_changed'
+            && entry.carriedFrom is string && entry.carriedFrom.matches('^[a-f0-9]{32}$')));
+    }
     function validDailyUsage(entry) {
-      return entry is map
-        && entry.keys().hasOnly(['date', 'tokens', 'estimatedCostUsd', 'finalized'])
-        && entry.keys().hasAll(['date', 'tokens', 'finalized'])
+      return entry.keys().hasOnly(['date', 'tokens', 'estimatedCostUsd', 'finalized', 'completeness', 'completenessReason', 'conflict', 'carriedFrom'])
         && entry.date is string && entry.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && entry.tokens is number && entry.tokens >= 0
         && entry.finalized is bool
-        && (!('estimatedCostUsd' in entry) || (entry.estimatedCostUsd is number && entry.estimatedCostUsd >= 0));
+        && entry.get('estimatedCostUsd', 0) is number && entry.get('estimatedCostUsd', 0) >= 0
+        && validDailyCompleteness(entry);
     }
     function validDailyChunk(daily) {
       return daily is list && daily.size() <= 5
